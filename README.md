@@ -29,10 +29,11 @@ A high-performance, zero-dependency\* React table component. Only the rows visib
 - Shimmer loading & infinite scroll
 - AI mode (natural-language queries, insights, charts)
 - Status bar, toolbar customization, custom icons
-- Theme support (auto / light / dark)
+- Theme support (auto / light / dark) with per-token overrides
 - Mobile-friendly context menus (long-press)
 - Nested / grouped columns
-- Zero-config styling (inline CSS, no imports needed)
+- Zero-config styling (no CSS imports needed), scoped per table
+- Localizable UI strings
 
 ---
 
@@ -81,10 +82,54 @@ export default function App() {
 
 ### Next.js (App Router)
 
+The package ships with a `"use client"` directive, so it can be imported from any file. Props that are functions (`render`, callbacks) can only be passed from Client Components, so most apps render it inside a `'use client'` component.
+
+---
+
+## Theming
+
+Every color is a CSS custom property. Set one accent and everything derived from it (selection, checkboxes, sort icons, resize line, focus ring, active page…) follows. Override any individual token on top:
+
 ```tsx
-'use client';
-import { BoltTable } from 'bolt-table';
+<BoltTable
+  theme="dark"                       // "auto" (default) | "light" | "dark"
+  accentColor="#6366f1"              // any CSS color: hex, rgb(), hsl(), oklch(), var(--brand)
+  themeOverrides={{
+    headerBg: "#1e1b4b",
+    rowSelectedBg: "rgba(99, 102, 241, 0.18)",
+    sortIcon: "#f59e0b",
+  }}
+  columns={columns}
+  data={data}
+/>
 ```
+
+Tokens: `accent`, `accentContrast`, `background`, `text`, `textMuted`, `border`, `danger`, `focusRing`, `headerBg`, `headerText`, `sortIcon`, `filterIcon`, `rowHoverBg`, `rowSelectedBg`, `rowSelectedHoverBg`, `pinnedColumnBg`, `pinnedRowBg`, `groupHeaderBg`, `expandedRowBg`, `checkboxBorder`, `checkboxCheckedBg`, `checkboxCheckmark`, `resizeLine`, `dragIndicator`, `menuBg`, `menuText`, `menuHoverBg`, `menuBorder`, `menuShadow`, `inputBg`, `footerBg`, `paginationActive`, `scrollbarThumb`, `shimmer`, `radius`.
+
+The same tokens are available from CSS as `--bt-<kebab-name>` (e.g. `--bt-row-hover-bg`) on the wrapper's `className`. Built-in styles have zero specificity, so your own `classNames` (Tailwind, CSS modules…) always win without `!important`.
+
+## Server-side data
+
+```tsx
+<BoltTable
+  sortMode="server"        // table emits onSortChange / onMultiSortChange, doesn't sort
+  filterMode="server"      // table emits onFilterChange / onGlobalSearchChange, doesn't filter
+  paginationMode="server"  // `data` is one page; `pagination.total` is the full count
+  pagination={{ current: page, pageSize: 25, total }}
+  onPaginationChange={(page, size) => load(page, size)}
+  …
+/>
+```
+
+When a mode isn't set it is inferred as before (`onSortChange` ⇒ server sorting, etc.), with a development warning asking you to make it explicit.
+
+## Localization
+
+```tsx
+<BoltTable locale={{ noData: "Keine Daten", searchPlaceholder: "Suchen…", sortAscending: "Aufsteigend" }} … />
+```
+
+See `BoltTableLocale` for every string.
 
 ---
 
@@ -115,6 +160,11 @@ import type {
   TreeDataConfig,
   ClassNamesTypes,
   StylesTypes,
+  BoltTableProps,
+  BoltTableTheme,
+  BoltTableThemeOverrides,
+  BoltTableLocale,
+  DataMode,
   AIResponse,
   AIOperation,
   BoltTableAIConfig,

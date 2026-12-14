@@ -17,6 +17,8 @@ const svgBase: React.SVGAttributes<SVGSVGElement> = {
   strokeWidth: 2,
   strokeLinecap: "round",
   strokeLinejoin: "round",
+  "aria-hidden": true,
+  focusable: "false",
 };
 
 export const GripVerticalIcon: React.FC<IconProps> = ({ style, className }) => (
@@ -199,6 +201,45 @@ export const MinimizeIcon: React.FC<IconProps> = ({ style, className }) => (
   </svg>
 );
 
+export const BarChartIcon: React.FC<IconProps> = ({ style, className }) => (
+  <svg {...svgBase} style={style} className={className}>
+    <path d="M2 20h.01" />
+    <path d="M7 20v-4" />
+    <path d="M12 20v-8" />
+    <path d="M17 20V8" />
+    <path d="M22 4v16" />
+  </svg>
+);
+
+export const ChartColumnIcon: React.FC<IconProps> = ({ style, className }) => (
+  <svg {...svgBase} style={style} className={className}>
+    <line x1="18" x2="18" y1="20" y2="10" />
+    <line x1="12" x2="12" y1="20" y2="4" />
+    <line x1="6" x2="6" y1="20" y2="14" />
+  </svg>
+);
+
+export const SaveIcon: React.FC<IconProps> = ({ style, className }) => (
+  <svg {...svgBase} style={style} className={className}>
+    <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+    <polyline points="17 21 17 13 7 13 7 21" />
+    <polyline points="7 3 7 8 15 8" />
+  </svg>
+);
+
+export const CheckIcon: React.FC<IconProps> = ({ style, className }) => (
+  <svg {...svgBase} style={style} className={className}>
+    <polyline points="20 6 9 17 4 12" />
+  </svg>
+);
+
+export const PlusIcon: React.FC<IconProps> = ({ style, className }) => (
+  <svg {...svgBase} style={style} className={className}>
+    <path d="M5 12h14" />
+    <path d="M12 5v14" />
+  </svg>
+);
+
 /** Customizable icon overrides for BoltTable. */
 export interface BoltTableIcons {
   gripVertical?: React.ReactNode;
@@ -222,6 +263,8 @@ export interface BoltTableIcons {
   sparkles?: React.ReactNode;
   send?: React.ReactNode;
   loader?: React.ReactNode;
+  /** @deprecated Not rendered anywhere; kept for type compatibility. */
   maximize?: React.ReactNode;
+  /** @deprecated Not rendered anywhere; kept for type compatibility. */
   minimize?: React.ReactNode;
 }

@@ -2,1181 +2,1053 @@
 
 import type { VirtualItem, Virtualizer } from "@tanstack/react-virtual";
 import React, {
-  useCallback,
+  CSSProperties,
+  createContext,
+  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 
-import { ClassNamesTypes, StylesTypes } from "./BoltTable";
-import type {
-  ColumnType,
-  DataRecord,
-  ExpandableConfig,
-  RowSelectionConfig,
-} from "./types";
+import type { ClassNamesTypes, StylesTypes } from "./BoltTable";
+import { useIsomorphicLayoutEffect } from "./hooks";
+import {
+  type BoltTableIcons,
+  ChevronRightIcon,
+  GripVerticalIcon,
+} from "./icons";
+import { defaultLocale, type BoltTableLocale } from "./locale";
+import { v } from "./theme";
+import type { ColumnType, DataRecord } from "./types";
+import {
+  DRAG_KEY,
+  EXPAND_KEY,
+  SELECT_KEY,
+  cx,
+  fieldOf,
+  isPlainColor,
+  isSystemKey,
+  warnOnce,
+} from "./utils";
 
-interface TableBodyProps {
-  /** Current page's row data */
+// ─── Public-ish config objects (built by BoltTable) ─────────────────────────
+
+export interface BodySelection {
+  type: "checkbox" | "radio";
+  isDisabled: (record: DataRecord) => boolean;
+  onToggle: (record: DataRecord, rowKey: string, event: React.ChangeEvent<HTMLInputElement>) => void;
+}
+
+export interface BodyExpansion {
+  canExpand: (record: DataRecord) => boolean;
+  showIcon: (record: DataRecord) => boolean;
+  onToggle: (rowKey: string) => void;
+  render: (record: DataRecord, index: number) => React.ReactNode;
+  maxHeight?: number;
+  expandIcon?: (props: {
+    expanded: boolean;
+    onExpand: (record: DataRecord, e: React.MouseEvent) => void;
+    record: DataRecord;
+  }) => React.ReactNode;
+}
+
+export interface BodyTree {
+  indentSize: number;
+  onToggle: (rowKey: string) => void;
+  expandIcon?: (expanded: boolean, record: DataRecord, level: number) => React.ReactNode;
+}
+
+export interface BodyGrouping {
+  onToggle: (groupKey: string) => void;
+  render?: (
+    groupKey: string,
+    groupValue: unknown,
+    rows: DataRecord[],
+    aggregates: Record<string, unknown>,
+    collapsed: boolean,
+  ) => React.ReactNode;
+  /** Column key → display title, used for aggregate labels. */
+  aggregateLabel: (columnKey: string) => string;
+}
+
+export interface BodyEditing {
+  cell: { rowKey: string; columnKey: string } | null;
+  onEdit: (value: unknown, record: DataRecord, dataIndex: string, rowIndex: number) => void;
+  onComplete: () => void;
+}
+
+export interface BodyRowDrag {
+  isDraggable: (record: DataRecord) => boolean;
+  onStart: (index: number, e: React.PointerEvent) => void;
+}
+
+// Internal row markers produced by BoltTable's data pipeline.
+export interface GroupHeaderRecord {
+  __bt_group_header__: true;
+  __bt_group_key__: string;
+  __bt_group_value__: unknown;
+  __bt_group_rows__: DataRecord[];
+  __bt_group_aggregates__: Record<string, unknown>;
+  __bt_group_collapsed__: boolean;
+}
+export const isGroupHeader = (r: DataRecord): r is DataRecord & GroupHeaderRecord =>
+  r.__bt_group_header__ === true;
+export const isShimmerRow = (r: DataRecord) => r.__bt_shimmer__ === true;
+export const TREE_LEVEL = "__bt_tree_level__";
+export const TREE_HAS_CHILDREN = "__bt_tree_has_children__";
+export const TREE_EXPANDED = "__bt_tree_expanded__";
+
+export interface TableBodyProps {
+  /** Rows for the virtualized section (current page, shimmer rows or group headers). */
   data: DataRecord[];
-
-  /** Ordered visible columns (left pinned → unpinned → right pinned) */
+  /** Columns to render, in visual order (a subset when column virtualization is on). */
   orderedColumns: ColumnType<DataRecord>[];
-
-  /** TanStack Virtual row virtualizer instance */
-  rowVirtualizer: Virtualizer<HTMLDivElement, Element>;
-
-  /** Map of column key → sticky offset in pixels */
+  /** Column key → 1-based CSS grid column index in the full grid. */
+  columnGridIndexMap: Map<string, number>;
+  /** Column key → sticky offset in px for pinned columns. */
   columnOffsets: Map<string, number>;
-
-  /** Shared style overrides from BoltTable */
-  styles?: StylesTypes;
-
-  /** Shared class name overrides from BoltTable */
-  classNames?: ClassNamesTypes;
-
-  /** Row selection configuration */
-  rowSelection?: RowSelectionConfig<DataRecord>;
-
-  /** Pre-normalized selected row keys (all strings) */
-  normalizedSelectedKeys?: string[];
-
-  /** Returns the string key for a given row record and index */
-  getRowKey?: (record: DataRecord, index: number) => string;
-
-  /** Returns the original-typed key for a given row record and index */
-  getRawRowKey?: (record: DataRecord, index: number) => React.Key;
-
-  /** Expandable row configuration */
-  expandable?: ExpandableConfig<DataRecord>;
-
-  /** Set of currently expanded row keys */
-  resolvedExpandedKeys?: Set<React.Key>;
-
-  /** Height of each regular row in pixels */
-  rowHeight?: number;
-
-  /** Total pixel width of all columns combined */
-  totalTableWidth?: number;
-
-  /** Visible width of the scroll container in pixels */
-  scrollAreaWidth?: number;
-
-  /** Accent color for the expand toggle button */
-  accentColor?: string;
-
-  /** Ref to the scroll container element */
-  scrollContainerRef?: React.RefObject<HTMLDivElement | null>;
-
-  /** When true, cells render as shimmer skeletons */
-  isLoading?: boolean;
-
-  /** Called when an expanded row's content height changes */
-  onExpandedRowResize?: (rowKey: string, contentHeight: number) => void;
-
-  /** Max height for expanded row panels (scrollable if exceeded) */
-  maxExpandedRowHeight?: number;
-
-  /** Rows pinned to the top of the table body */
-  pinnedTopData?: DataRecord[];
-
-  /** Rows pinned to the bottom of the table body */
-  pinnedBottomData?: DataRecord[];
-
-  /** CSS gridTemplateColumns string matching the parent grid */
-  gridTemplateColumns?: string;
-
-  /** Height of the column header row in pixels */
-  headerHeight?: number;
-
-  /** Returns a CSS class name for a given row based on its record and index */
-  rowClassName?: (record: DataRecord, index: number) => string;
-
-  /** Returns inline CSS styles for a given row based on its record and index */
-  rowStyle?: (record: DataRecord, index: number) => React.CSSProperties;
-
-  /** CSS grid row index for the body area. Defaults to 2. Set to 3 when column groups add an extra header row. */
-  bodyGridRow?: number;
-
-  /** Called when a user finishes editing an editable cell. */
-  onEdit?: (
-    value: unknown,
-    record: DataRecord,
-    dataIndex: string,
-    rowIndex: number,
-  ) => void;
-
-  /** Identifies the cell currently in edit mode (set from the context menu). */
-  editingCell?: { rowKey: string; columnKey: string } | null;
-
-  /** Called when the editing input commits or cancels — clears `editingCell`. */
-  onEditComplete?: () => void;
-
-  /** When true, rows use content-based heights measured by ResizeObserver. */
+  /** Keys of the outermost pinned columns (draw a divider on their inner edge). */
+  pinEdges: { left?: string; right?: string };
+  gridTemplateColumns: string;
+  scrollAreaWidth: number;
+  rowVirtualizer: Virtualizer<HTMLDivElement, Element>;
+  /** Attach the virtualizer's measurement observer to rows (dynamic heights / expanded rows). */
+  measureRows: boolean;
+  bodyGridRow: number;
+  headerHeight: number;
+  rowHeight: number;
   enableDynamicRowHeight?: boolean;
-
-  /** Called when a row's measured height changes. Used by the parent to update the virtualizer. */
-  onRowHeightChange?: (index: number, height: number) => void;
-
-  /** Maps column key → 1-based CSS grid column index in the full (non-virtualized) grid. Required for correct placement when column virtualization is enabled. */
-  columnGridIndexMap?: Map<string, number>;
-
-  /** Optional AI cell style function. Returns extra styles for a specific cell. */
-  cellStyleFn?: (
-    record: DataRecord,
-    columnKey: string,
-  ) => React.CSSProperties | undefined;
-
-  /** Called when the user starts dragging a row by its grip handle. */
-  onRowDragStart?: (rowIndex: number, e: React.PointerEvent) => void;
-
-  /** Enable row position animation on data changes. */
-  enableRowAnimation?: boolean;
-
-  /** Called when a group header is clicked to toggle collapse. */
-  onGroupToggle?: (groupKey: string) => void;
-
-  /** Accent color for group headers. */
-  groupAccentColor?: string;
-
-  /** Called when a tree node expand/collapse is toggled. */
-  onTreeToggle?: (key: React.Key) => void;
-
-  /** Tree data indent size in pixels per level. */
-  treeIndentSize?: number;
-}
-
-const SHIMMER_WIDTHS = [55, 70, 45, 80, 60, 50, 75, 65];
-
-interface CellProps {
-  value: unknown;
-  record: DataRecord;
-  column: ColumnType<DataRecord>;
-  rowIndex: number;
+  isLoading?: boolean;
+  getRowKey: (record: DataRecord, index: number) => string;
+  selectedKeys?: ReadonlySet<string>;
+  expandedKeys?: ReadonlySet<string>;
+  pinnedTopData?: DataRecord[];
+  pinnedBottomData?: DataRecord[];
+  onPinnedHeightChange?: (top: number, bottom: number) => void;
+  selection?: BodySelection;
+  expansion?: BodyExpansion;
+  tree?: BodyTree;
+  grouping?: BodyGrouping;
+  editing?: BodyEditing;
+  rowDrag?: BodyRowDrag;
+  rowClassName?: (record: DataRecord, index: number) => string;
+  rowStyle?: (record: DataRecord, index: number) => CSSProperties | undefined;
+  cellStyle?: (record: DataRecord, column: ColumnType<DataRecord>) => CSSProperties | undefined;
+  cellClassName?: (record: DataRecord, column: ColumnType<DataRecord>) => string | undefined;
   classNames?: ClassNamesTypes;
   styles?: StylesTypes;
-  isSelected?: boolean;
-  isExpanded?: boolean;
-  rowSelection?: RowSelectionConfig<DataRecord>;
-  normalizedSelectedKeys?: string[];
-  rowKey?: string;
-  allData?: DataRecord[];
-  getRowKey?: (record: DataRecord, index: number) => string;
-  getRawRowKey?: (record: DataRecord, index: number) => React.Key;
-  accentColor?: string;
-  isLoading?: boolean;
-  onEdit?: (
-    value: unknown,
-    record: DataRecord,
-    dataIndex: string,
-    rowIndex: number,
-  ) => void;
-  isEditing?: boolean;
-  onEditComplete?: () => void;
-  cellStyleFn?: (
-    record: DataRecord,
-    columnKey: string,
-  ) => React.CSSProperties | undefined;
-  treeLevel?: number;
-  treeHasChildren?: boolean;
-  treeExpanded?: boolean;
-  treeIndentSize?: number;
-  onTreeToggle?: (key: React.Key) => void;
-  treeKey?: React.Key;
-  isFirstDataCol?: boolean;
+  icons?: BoltTableIcons;
+  locale?: BoltTableLocale;
+  enableRowAnimation?: boolean;
+  /** Number of header rows, for `aria-rowindex`. */
+  headerRowCount?: number;
 }
 
-const EditableCell = ({
+type Section = "body" | "top" | "bottom";
+
+interface BodyContextValue extends TableBodyProps {
+  firstDataColumnKey?: string;
+  locale: BoltTableLocale;
+}
+
+const BodyContext = createContext<BodyContextValue | null>(null);
+const useBody = () => useContext(BodyContext)!;
+
+const SHIMMER_WIDTHS = [55, 70, 45, 80, 60, 50, 75, 65, 40, 72];
+export const Z_PINNED_CELL = 1;
+const Z_PINNED_ROWS = 5;
+
+const ALIGN: Record<string, CSSProperties["justifyContent"]> = {
+  left: "flex-start",
+  center: "center",
+  right: "flex-end",
+};
+
+// ─── Value formatting ───────────────────────────────────────────────────────
+
+/** Renders raw cell values safely (booleans, dates and objects would otherwise render blank or crash). */
+function formatValue(value: unknown): React.ReactNode {
+  if (value == null) return "";
+  if (typeof value === "string" || typeof value === "number") return value;
+  if (typeof value === "boolean" || typeof value === "bigint") return String(value);
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? "" : value.toLocaleString();
+  if (React.isValidElement(value)) return value;
+  if (Array.isArray(value)) return value.map((v) => (typeof v === "object" ? JSON.stringify(v) : String(v))).join(", ");
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function renderContent(col: ColumnType<DataRecord>, value: unknown, record: DataRecord, index: number) {
+  if (!col.render) return formatValue(value);
+  try {
+    return col.render(value, record, index);
+  } catch (err) {
+    warnOnce(`render-${col.key}`, `render() of column "${col.key}" threw: ${String(err)}`);
+    return formatValue(value);
+  }
+}
+
+/** Splits a row style into the parts applied to the row element and a plain background color. */
+function splitRowStyle(style: CSSProperties | undefined): [CSSProperties | undefined, string | undefined] {
+  if (!style) return [undefined, undefined];
+  const { background, backgroundColor, ...rest } = style;
+  const bg = backgroundColor ?? background;
+  if (bg === undefined) return [style, undefined];
+  if (isPlainColor(bg)) return [rest, bg];
+  return [style, undefined];
+}
+
+// ─── Editors ────────────────────────────────────────────────────────────────
+
+function toDateInputValue(value: unknown): string {
+  if (value == null || value === "") return "";
+  if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}/.test(value)) return value.slice(0, 10);
+  const d = value instanceof Date ? value : new Date(value as string | number);
+  if (Number.isNaN(d.getTime())) return "";
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}
+
+const EDITOR_STYLE: CSSProperties = {
+  width: "100%",
+  height: "100%",
+  minWidth: 0,
+  border: "none",
+  outline: "none",
+  background: "transparent",
+  font: "inherit",
+  color: "inherit",
+  textAlign: "inherit",
+  padding: 0,
+  margin: 0,
+  boxSizing: "border-box",
+};
+
+function EditableCell({
   value,
   record,
   column,
   rowIndex,
   onEdit,
-  onEditComplete,
+  onComplete,
 }: {
   value: unknown;
   record: DataRecord;
   column: ColumnType<DataRecord>;
   rowIndex: number;
-  onEdit: (
-    value: unknown,
-    record: DataRecord,
-    dataIndex: string,
-    rowIndex: number,
-  ) => void;
-  onEditComplete: () => void;
-}) => {
+  onEdit: BodyEditing["onEdit"];
+  onComplete: () => void;
+}) {
   const editorType = column.editorType ?? "text";
-  const [draft, setDraft] = useState(String(value ?? ""));
-  const inputRef = useRef<HTMLInputElement | HTMLSelectElement>(null);
+  const options = useMemo(
+    () =>
+      (column.editorOptions ?? []).map((opt) =>
+        typeof opt === "string" ? { label: opt, value: opt as unknown } : opt,
+      ),
+    [column.editorOptions],
+  );
+  const initialDraft =
+    editorType === "date"
+      ? toDateInputValue(value)
+      : editorType === "select"
+        ? String(Math.max(0, options.findIndex((o) => Object.is(o.value, value) || String(o.value) === String(value))))
+        : String(value ?? "");
+  const [draft, setDraft] = useState(initialDraft);
+  const doneRef = useRef(false);
+  const inputRef = useRef<HTMLInputElement & HTMLSelectElement>(null);
 
   useEffect(() => {
-    setDraft(String(value ?? ""));
-    requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      if (inputRef.current instanceof HTMLInputElement) {
-        inputRef.current.select();
-      }
-    });
-  }, [value]);
+    const el = inputRef.current as HTMLInputElement | HTMLSelectElement | null;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (el instanceof HTMLInputElement && (el.type === "text" || el.type === "number")) el.select();
+  }, []);
 
-  const commit = useCallback(
-    (newVal?: unknown) => {
-      const raw = String(value ?? "");
-      const finalVal = newVal !== undefined ? newVal : draft;
-      if (String(finalVal) !== raw && column.dataIndex) {
-        let coerced: unknown = finalVal;
-        if (newVal === undefined) {
-          coerced =
-            typeof value === "number" && !Number.isNaN(Number(draft))
-              ? Number(draft)
-              : draft;
-        }
-        onEdit(coerced, record, column.dataIndex, rowIndex);
-      }
-      onEditComplete();
-    },
-    [draft, value, column.dataIndex, record, rowIndex, onEdit, onEditComplete],
-  );
-
-  const cancel = useCallback(() => {
-    onEditComplete();
-  }, [onEditComplete]);
-
-  const baseStyle: React.CSSProperties = {
-    width: "100%",
-    height: "100%",
-    border: "none",
-    outline: "none",
-    background: "transparent",
-    font: "inherit",
-    color: "inherit",
-    padding: 0,
-    margin: 0,
-    boxSizing: "border-box",
+  const finish = (next: unknown, changed: boolean) => {
+    if (doneRef.current) return;
+    doneRef.current = true;
+    if (changed && column.dataIndex) onEdit(next, record, column.dataIndex, rowIndex);
+    onComplete();
   };
+
+  const commitDraft = (raw: string) => {
+    let next: unknown = raw;
+    if (editorType === "select") next = options[Number(raw)]?.value;
+    else if (editorType === "number" || (typeof value === "number" && editorType === "text")) {
+      next = raw.trim() === "" ? null : Number.isNaN(Number(raw)) ? raw : Number(raw);
+    }
+    const changed =
+      editorType === "select"
+        ? !Object.is(next, value)
+        : editorType === "date"
+          ? raw !== toDateInputValue(value)
+          : String(next ?? "") !== String(value ?? "");
+    finish(next, changed);
+  };
+
+  const cancel = () => finish(undefined, false);
 
   if (editorType === "toggle") {
     return (
-      <label style={{ display: "flex", alignItems: "center", cursor: "pointer", width: "100%", height: "100%" }}>
-        <input
-          data-bt-check=""
-          type="checkbox"
-          checked={!!value}
-          onChange={(e) => {
-            commit(e.target.checked);
-          }}
-        />
-      </label>
+      <input
+        ref={inputRef}
+        data-bt-check=""
+        type="checkbox"
+        defaultChecked={!!value}
+        onChange={(e) => finish(e.target.checked, e.target.checked !== !!value)}
+        onBlur={cancel}
+        onKeyDown={(e) => e.key === "Escape" && cancel()}
+      />
     );
   }
 
   if (editorType === "select") {
-    const options = column.editorOptions ?? [];
     return (
       <select
-        ref={inputRef as React.RefObject<HTMLSelectElement>}
+        ref={inputRef}
         value={draft}
         onChange={(e) => {
           setDraft(e.target.value);
-          commit(e.target.value);
+          commitDraft(e.target.value);
         }}
-        onBlur={() => commit()}
+        onBlur={() => commitDraft(draft)}
         onKeyDown={(e) => {
           if (e.key === "Escape") cancel();
+          if (e.key === "Enter") commitDraft(draft);
         }}
-        style={{ ...baseStyle, cursor: "pointer" }}
+        style={{ ...EDITOR_STYLE, cursor: "pointer" }}
       >
-        {options.map((opt) => {
-          const label = typeof opt === "string" ? opt : opt.label;
-          const val = typeof opt === "string" ? opt : String(opt.value);
-          return (
-            <option key={val} value={val}>
-              {label}
-            </option>
-          );
-        })}
+        {options.map((opt, i) => (
+          <option key={i} value={String(i)}>
+            {opt.label}
+          </option>
+        ))}
       </select>
     );
   }
 
   return (
     <input
-      ref={inputRef as React.RefObject<HTMLInputElement>}
+      ref={inputRef}
       type={editorType === "date" ? "date" : editorType === "number" ? "number" : "text"}
       value={draft}
       onChange={(e) => setDraft(e.target.value)}
-      onBlur={() => commit()}
+      onBlur={() => commitDraft(draft)}
       onKeyDown={(e) => {
-        if (e.key === "Enter") commit();
+        if (e.key === "Enter") commitDraft(draft);
         if (e.key === "Escape") cancel();
       }}
-      style={baseStyle}
+      style={EDITOR_STYLE}
     />
   );
+}
+
+/** Resolves `column.lazyLoad` for one cell, showing a shimmer until it settles. */
+function LazyCellValue({
+  column,
+  record,
+  rowIndex,
+}: {
+  column: ColumnType<DataRecord>;
+  record: DataRecord;
+  rowIndex: number;
+}) {
+  const [state, setState] = useState<{ loaded: boolean; value: unknown }>({ loaded: false, value: undefined });
+  const lazyLoad = column.lazyLoad!;
+  useEffect(() => {
+    let cancelled = false;
+    setState({ loaded: false, value: undefined });
+    lazyLoad(record).then(
+      (value) => !cancelled && setState({ loaded: true, value }),
+      () => !cancelled && setState({ loaded: true, value: undefined }),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [lazyLoad, record]);
+  if (!state.loaded) return <div data-bt-shimmer="" style={{ width: "60%", height: 14 }} />;
+  return <>{renderContent(column, state.value, record, rowIndex)}</>;
+}
+
+// ─── Cells ──────────────────────────────────────────────────────────────────
+
+function Chevron({ expanded, size = 14 }: { expanded: boolean; size?: number }) {
+  return (
+    <span
+      data-bt-chevron=""
+      style={{
+        display: "inline-flex",
+        flexShrink: 0,
+        transform: expanded ? "rotate(90deg)" : "none",
+        transition: "transform 0.15s ease",
+      }}
+    >
+      <ChevronRightIcon style={{ width: size, height: size }} />
+    </span>
+  );
+}
+
+const TOGGLE_BUTTON: CSSProperties = {
+  display: "inline-flex",
+  alignItems: "center",
+  justifyContent: "center",
+  width: 20,
+  height: 20,
+  padding: 0,
+  margin: 0,
+  border: "none",
+  borderRadius: 3,
+  background: "transparent",
+  color: "inherit",
+  cursor: "pointer",
+  flexShrink: 0,
 };
-EditableCell.displayName = "EditableCell";
 
-const Cell = React.memo(
-  ({
-    value,
-    record,
-    column,
-    rowIndex,
-    classNames,
-    styles,
-    isSelected,
-    rowSelection,
-    rowKey,
-    allData,
-    getRowKey,
-    getRawRowKey,
-    accentColor,
-    isLoading,
-    onEdit,
-    isEditing,
-    onEditComplete,
-    cellStyleFn,
-    treeLevel,
-    treeHasChildren,
-    treeExpanded,
-    treeIndentSize = 20,
-    onTreeToggle,
-    treeKey,
-    isFirstDataCol,
-  }: CellProps) => {
-    const isPinned = Boolean(column.pinned);
-    const extraCellStyle = cellStyleFn?.(record, column.dataIndex ?? column.key);
+interface CellLayout {
+  gridColumn: number;
+  pinned: "left" | "right" | false;
+  offset?: number;
+  edge?: "left" | "right";
+}
 
-    const [lazyValue, setLazyValue] = useState<{ loaded: boolean; value: unknown }>({ loaded: false, value: undefined });
-    useEffect(() => {
-      if (!column.lazyLoad) return;
-      let cancelled = false;
-      setLazyValue({ loaded: false, value: undefined });
-      column.lazyLoad(record).then((v) => {
-        if (!cancelled) setLazyValue({ loaded: true, value: v });
-      }).catch(() => {
-        if (!cancelled) setLazyValue({ loaded: true, value: undefined });
-      });
-      return () => { cancelled = true; };
-    }, [column.lazyLoad, record]);
-    if (
-      isLoading &&
-      column.key !== "__select__" &&
-      column.key !== "__expand__"
-    ) {
-      const shimmerContent = column.shimmerRender ? (
-        column.shimmerRender()
-      ) : (
-        <div
-          style={{
-            backgroundColor: "rgba(100, 116, 139, 0.15)",
-            animation: "bt-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
-            borderRadius: 4,
-            width: `${SHIMMER_WIDTHS[(rowIndex + column.key.length) % SHIMMER_WIDTHS.length]}%`,
-            height: 14,
-          }}
-        />
-      );
+function cellBaseStyle(
+  ctx: BodyContextValue,
+  col: ColumnType<DataRecord>,
+  layout: CellLayout,
+): CSSProperties {
+  const style: CSSProperties = {
+    gridColumn: layout.gridColumn,
+    gridRow: 1,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: isSystemKey(col.key) ? "center" : ALIGN[col.align ?? "left"],
+    textAlign: col.align ?? "left",
+    minWidth: 0,
+    overflow: "hidden",
+    boxSizing: "border-box",
+    padding: isSystemKey(col.key) ? 0 : ctx.enableDynamicRowHeight ? "6px 8px" : "0 8px",
+    borderBottom: `1px solid ${v("border")}`,
+  };
+  if (layout.pinned) {
+    style.position = "sticky";
+    style.zIndex = Z_PINNED_CELL;
+    if (layout.pinned === "left") style.left = layout.offset ?? 0;
+    else style.right = layout.offset ?? 0;
+  }
+  if (layout.edge === "left") style.boxShadow = `inset -1px 0 0 ${v("border")}`;
+  else if (layout.edge === "right") style.boxShadow = `inset 1px 0 0 ${v("border")}`;
+  return style;
+}
 
-      return (
-        <div
-          className={`${column.className ?? ""} ${classNames?.cell ?? ""} ${isPinned ? (classNames?.pinnedCell ?? "") : ""}`}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            overflow: "hidden",
-            borderBottom: "1px solid rgba(128,128,128,0.2)",
-            paddingLeft: 8,
-            paddingRight: 8,
-            height: "100%",
-            boxSizing: "border-box",
-            ...column.style,
-            ...(isPinned ? styles?.pinnedCell : undefined),
-            ...styles?.cell,
-          }}
-        >
-          {shimmerContent}
-        </div>
-      );
-    }
+function Cell({
+  col,
+  layout,
+  record,
+  rowKey,
+  rowIndex,
+  isSelected,
+  isExpanded,
+  isEditing,
+  shimmer,
+}: {
+  col: ColumnType<DataRecord>;
+  layout: CellLayout;
+  record: DataRecord;
+  rowKey: string;
+  rowIndex: number;
+  isSelected: boolean;
+  isExpanded: boolean;
+  isEditing: boolean;
+  shimmer: boolean;
+}) {
+  const ctx = useBody();
+  const { classNames, styles, locale } = ctx;
+  const system = isSystemKey(col.key);
+  const extraClass = !shimmer && !system ? ctx.cellClassName?.(record, col) : undefined;
+  const extraStyle = !shimmer && !system ? ctx.cellStyle?.(record, col) : undefined;
 
-    if (column.key === "__select__" && rowSelection && rowKey !== undefined) {
-      const checkboxProps = rowSelection.getCheckboxProps?.(record) ?? {
-        disabled: false,
-      };
+  const style: CSSProperties = {
+    ...cellBaseStyle(ctx, col, layout),
+    ...(system ? undefined : col.style),
+    ...(layout.pinned ? styles?.pinnedCell : undefined),
+    ...styles?.cell,
+    ...extraStyle,
+  };
+  if (isEditing) style.boxShadow = `inset 0 0 0 2px ${v("accent")}`;
 
-      const rawKey: React.Key = getRawRowKey
-        ? getRawRowKey(record, rowIndex)
-        : rowKey!;
-
-      const content =
-        rowSelection.type === "radio" ? (
-          <input
-            data-bt-check=""
-            type="radio"
-            checked={!!isSelected}
-            disabled={checkboxProps.disabled}
-            onChange={(e) => {
-              e.stopPropagation();
-              rowSelection.onSelect?.(record, true, [record], e.nativeEvent);
-              rowSelection.onChange?.([rawKey], [record], { type: "single" });
-            }}
-          />
-        ) : (
-          <input
-            data-bt-check=""
-            type="checkbox"
-            checked={!!isSelected}
-            disabled={checkboxProps.disabled}
-            onChange={(e) => {
-              e.stopPropagation();
-              const currentKeys = rowSelection.selectedRowKeys ?? [];
-              const newSelected = isSelected
-                ? currentKeys.filter((k) => String(k) !== rowKey)
-                : [...currentKeys, rawKey];
-              const newSelectedRows = (allData ?? []).filter((row, idx) => {
-                const rk = getRowKey ? getRowKey(row, idx) : String(idx);
-                return newSelected.some((k) => String(k) === rk);
-              });
-              rowSelection.onSelect?.(
-                record,
-                !isSelected,
-                newSelectedRows,
-                e.nativeEvent,
-              );
-              rowSelection.onChange?.(newSelected, newSelectedRows, {
-                type: "multiple",
-              });
-            }}
-          />
-        );
-
-      return (
-        <div
-          className={`${column.className ?? ""} ${classNames?.cell ?? ""} ${isPinned ? (classNames?.pinnedCell ?? "") : ""}`}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            overflow: "hidden",
-            borderBottom: "1px solid rgba(128,128,128,0.2)",
-            paddingLeft: 8,
-            paddingRight: 8,
-            justifyContent:
-              column.key === "__select__" || column.key === "__expand__"
-                ? "center"
-                : undefined,
-            height: "100%",
-            boxSizing: "border-box",
-            ...column.style,
-            ...(isPinned ? styles?.pinnedCell : undefined),
-            ...styles?.cell,
-          }}
-        >
-          {content}
-        </div>
-      );
-    }
-
-    if (column.lazyLoad && !lazyValue.loaded) {
-      return (
-        <div
-          role="gridcell"
-          className={`${column.className ?? ""} ${classNames?.cell ?? ""}`}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            overflow: "hidden",
-            borderBottom: "1px solid rgba(128,128,128,0.2)",
-            paddingLeft: 8,
-            paddingRight: 8,
-            height: "100%",
-            boxSizing: "border-box",
-            ...column.style,
-            ...styles?.cell,
-          }}
-        >
-          <div
-            style={{
-              backgroundColor: "rgba(100, 116, 139, 0.15)",
-              animation: "bt-pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite",
-              borderRadius: 4,
-              width: "60%",
-              height: 14,
-            }}
-          />
-        </div>
-      );
-    }
-
-    const effectiveValue = column.lazyLoad ? lazyValue.value : value;
-
-    const isEditable = !!column.editable && !column.render && !!onEdit;
-    const showEditor = isEditable && isEditing && onEditComplete;
-
-    let content: React.ReactNode;
-    if (showEditor) {
-      content = (
-        <EditableCell
-          value={effectiveValue}
-          record={record}
-          column={column}
-          rowIndex={rowIndex}
-          onEdit={onEdit!}
-          onEditComplete={onEditComplete!}
-        />
-      );
-    } else if (column.render) {
-      try {
-        content = column.render(effectiveValue, record, rowIndex);
-      } catch {
-        content = String(effectiveValue ?? "");
-      }
-    } else {
-      content = (effectiveValue as React.ReactNode) ?? "";
-    }
-
-    const isSystem = column.key === "__select__" || column.key === "__expand__";
-    const showTreeIndent = isFirstDataCol && treeLevel != null && treeLevel > 0;
-    const showTreeToggle = isFirstDataCol && treeHasChildren;
-    const treeIndent = showTreeIndent ? treeLevel * treeIndentSize : 0;
-
-    return (
+  let content: React.ReactNode;
+  if (shimmer) {
+    content = system ? (
+      <div data-bt-shimmer="" style={{ width: 16, height: 16, borderRadius: 3 }} />
+    ) : col.shimmerRender ? (
+      col.shimmerRender()
+    ) : (
       <div
-        role="gridcell"
-        className={`${column.className ?? ""} ${classNames?.cell ?? ""} ${isPinned ? (classNames?.pinnedCell ?? "") : ""}`}
+        data-bt-shimmer=""
         style={{
-          display: "flex",
-          alignItems: "center",
-          overflow: "hidden",
-          borderBottom: "1px solid rgba(128,128,128,0.2)",
-          paddingLeft: isFirstDataCol ? 8 + treeIndent : 8,
-          paddingRight: 8,
-          justifyContent: isSystem ? "center" : undefined,
-          height: "100%",
-          boxSizing: "border-box",
-          minWidth: 0,
-          ...column.style,
-          ...(isPinned ? styles?.pinnedCell : undefined),
-          ...styles?.cell,
-          ...extraCellStyle,
+          height: 14,
+          width: `${SHIMMER_WIDTHS[(rowIndex * 7 + col.key.length) % SHIMMER_WIDTHS.length]}%`,
+          animationDelay: `${((rowIndex * 7 + col.key.length) % 12) * 60}ms`,
         }}
-      >
-        {showTreeToggle && (
+      />
+    );
+  } else if (col.key === SELECT_KEY && ctx.selection) {
+    const sel = ctx.selection;
+    content = (
+      <input
+        data-bt-check=""
+        type={sel.type}
+        aria-label={locale.selectRow}
+        checked={isSelected}
+        disabled={sel.isDisabled(record)}
+        onChange={(e) => sel.onToggle(record, rowKey, e)}
+      />
+    );
+  } else if (col.key === EXPAND_KEY && ctx.expansion) {
+    const exp = ctx.expansion;
+    if (exp.canExpand(record) && exp.showIcon(record)) {
+      if (exp.expandIcon) {
+        content = exp.expandIcon({
+          expanded: isExpanded,
+          onExpand: (_, e) => {
+            e.stopPropagation();
+            exp.onToggle(rowKey);
+          },
+          record,
+        });
+      } else {
+        const custom = isExpanded ? ctx.icons?.chevronDown : ctx.icons?.chevronRight;
+        content = (
           <button
             type="button"
-            onClick={(e) => { e.stopPropagation(); onTreeToggle?.(treeKey!); }}
+            data-bt-focusable=""
+            aria-expanded={isExpanded}
+            aria-label={isExpanded ? locale.collapseRow : locale.expandRow}
+            onClick={(e) => {
+              e.stopPropagation();
+              exp.onToggle(rowKey);
+            }}
+            style={{ ...TOGGLE_BUTTON, color: v("accent") }}
+          >
+            {custom ?? <Chevron expanded={isExpanded} />}
+          </button>
+        );
+      }
+    }
+  } else if (col.key === DRAG_KEY && ctx.rowDrag) {
+    const drag = ctx.rowDrag;
+    if (drag.isDraggable(record)) {
+      content = (
+        <span
+          data-bt-interactive=""
+          title={locale.dragRow}
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            drag.onStart(rowIndex, e);
+          }}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            width: "100%",
+            height: "100%",
+            cursor: "grab",
+            touchAction: "none",
+            color: v("textMuted"),
+          }}
+        >
+          {ctx.icons?.gripVertical ?? <GripVerticalIcon style={{ width: 12, height: 12 }} />}
+        </span>
+      );
+    }
+  } else {
+    const value = record[fieldOf(col)];
+    const editing = isEditing && ctx.editing && !!col.editable && !col.render;
+    const treeCol = ctx.tree && col.key === ctx.firstDataColumnKey;
+    const level = treeCol ? Number(record[TREE_LEVEL] ?? 0) : 0;
+    const hasChildren = !!treeCol && record[TREE_HAS_CHILDREN] === true;
+    const treeExpanded = !!treeCol && record[TREE_EXPANDED] === true;
+
+    const inner = editing ? (
+      <EditableCell
+        value={value}
+        record={record}
+        column={col}
+        rowIndex={rowIndex}
+        onEdit={ctx.editing!.onEdit}
+        onComplete={ctx.editing!.onComplete}
+      />
+    ) : col.lazyLoad ? (
+      <LazyCellValue column={col} record={record} rowIndex={rowIndex} />
+    ) : (
+      renderContent(col, value, record, rowIndex)
+    );
+
+    content = (
+      <>
+        {treeCol && (
+          <span
             style={{
               display: "inline-flex",
               alignItems: "center",
-              justifyContent: "center",
-              background: "none",
-              border: "none",
-              cursor: "pointer",
-              padding: 0,
-              marginRight: 4,
-              width: 16,
-              height: 16,
               flexShrink: 0,
-              transform: treeExpanded ? "rotate(0deg)" : "rotate(-90deg)",
-              transition: "transform 0.15s ease",
-              fontSize: "0.75em",
-              color: "inherit",
-              opacity: 0.6,
+              paddingLeft: level * ctx.tree!.indentSize,
+              marginRight: 4,
             }}
           >
-            ▼
-          </button>
+            {hasChildren ? (
+              <button
+                type="button"
+                data-bt-focusable=""
+                aria-expanded={treeExpanded}
+                aria-label={treeExpanded ? locale.collapseRow : locale.expandRow}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  ctx.tree!.onToggle(rowKey);
+                }}
+                style={{ ...TOGGLE_BUTTON, color: v("textMuted") }}
+              >
+                {ctx.tree!.expandIcon?.(treeExpanded, record, level) ?? <Chevron expanded={treeExpanded} />}
+              </button>
+            ) : (
+              <span style={{ width: 20, flexShrink: 0 }} />
+            )}
+          </span>
         )}
-        {isFirstDataCol && treeLevel != null && !treeHasChildren && (
-          <span style={{ display: "inline-block", width: 20, flexShrink: 0 }} />
-        )}
-        {isSystem ? (
-          content
-        ) : showEditor ? (
-          content
+        {editing ? (
+          <div style={{ flex: "1 1 auto", minWidth: 0, alignSelf: "stretch", display: "flex", alignItems: "center" }}>
+            {inner}
+          </div>
         ) : (
           <div
+            data-bt-cell-content=""
             style={{
+              minWidth: 0,
               overflow: "hidden",
               textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              minWidth: 0,
-              maxWidth: "100%",
-            }}
-            onMouseEnter={(e) => {
-              const el = e.currentTarget;
-              if (el.scrollWidth > el.clientWidth) {
-                el.title = el.textContent ?? "";
-              } else {
-                el.removeAttribute("title");
-              }
+              whiteSpace: ctx.enableDynamicRowHeight ? "normal" : "nowrap",
+              overflowWrap: ctx.enableDynamicRowHeight ? "anywhere" : undefined,
             }}
           >
-            {content}
+            {inner}
           </div>
         )}
-      </div>
+      </>
     );
-  },
-  (prev, next) => {
-    if (prev.isLoading !== next.isLoading) return false;
-    if (prev.column.pinned !== next.column.pinned) return false;
-    if (prev.classNames !== next.classNames) return false;
-    if (prev.styles !== next.styles) return false;
-    if (prev.column.editable !== next.column.editable) return false;
-    if (prev.onEdit !== next.onEdit) return false;
-    if (prev.isEditing !== next.isEditing) return false;
-    if (prev.onEditComplete !== next.onEditComplete) return false;
-    if (prev.cellStyleFn !== next.cellStyleFn) return false;
-    if (prev.column.key === "__select__") {
-      return (
-        prev.isSelected === next.isSelected &&
-        prev.normalizedSelectedKeys === next.normalizedSelectedKeys
-      );
-    }
-    if (prev.column.key === "__expand__") {
-      return prev.isExpanded === next.isExpanded;
-    }
-    if (prev.column.render) {
-      if (prev.record !== next.record) return false;
-      if (prev.rowIndex !== next.rowIndex) return false;
-      return prev.column.render === next.column.render;
-    }
-    return (
-      prev.value === next.value &&
-      prev.rowIndex === next.rowIndex &&
-      prev.column.key === next.column.key
-    );
-  },
-);
-Cell.displayName = "Cell";
-
-/** Wraps expanded row content and reports its height via ResizeObserver. */
-const MeasuredExpandedRow = React.memo(
-  ({
-    rowKey,
-    onResize,
-    children,
-  }: {
-    rowKey: string;
-    onResize: (rowKey: string, height: number) => void;
-    children: React.ReactNode;
-  }) => {
-    const ref = useRef<HTMLDivElement>(null);
-
-    const onResizeRef = useRef(onResize);
-    useEffect(() => {
-      onResizeRef.current = onResize;
-    }, [onResize]);
-
-    useEffect(() => {
-      const el = ref.current;
-      if (!el) return;
-      const observer = new ResizeObserver((entries) => {
-        const height = entries[0]?.borderBoxSize?.[0]?.blockSize;
-        if (height != null && height > 0) {
-          onResizeRef.current(rowKey, height);
-        }
-      });
-      observer.observe(el);
-      return () => observer.disconnect();
-    }, [rowKey]);
-
-    return <div ref={ref}>{children}</div>;
-  },
-);
-MeasuredExpandedRow.displayName = "MeasuredExpandedRow";
-
-/** Measures actual row height when dynamic row heights are enabled. */
-const DynamicRowMeasurer = React.memo(
-  ({
-    index,
-    onHeightChange,
-    children,
-  }: {
-    index: number;
-    onHeightChange: (index: number, height: number) => void;
-    children: React.ReactNode;
-  }) => {
-    const ref = useRef<HTMLDivElement>(null);
-    const onHeightChangeRef = useRef(onHeightChange);
-    useEffect(() => {
-      onHeightChangeRef.current = onHeightChange;
-    }, [onHeightChange]);
-
-    useEffect(() => {
-      const el = ref.current;
-      if (!el) return;
-      const observer = new ResizeObserver((entries) => {
-        const height = entries[0]?.borderBoxSize?.[0]?.blockSize;
-        if (height != null && height > 0) {
-          onHeightChangeRef.current(index, Math.ceil(height));
-        }
-      });
-      observer.observe(el);
-      return () => observer.disconnect();
-    }, [index]);
-
-    return <div ref={ref}>{children}</div>;
-  },
-);
-DynamicRowMeasurer.displayName = "DynamicRowMeasurer";
-
-const TableBody: React.FC<TableBodyProps> = ({
-  data,
-  orderedColumns,
-  rowVirtualizer,
-  columnOffsets,
-  styles,
-  classNames,
-  rowSelection,
-  normalizedSelectedKeys = [],
-  getRowKey,
-  getRawRowKey,
-  expandable,
-  resolvedExpandedKeys,
-  rowHeight = 40,
-  totalTableWidth,
-  scrollAreaWidth,
-  accentColor,
-  isLoading = false,
-  onExpandedRowResize,
-  maxExpandedRowHeight,
-  pinnedTopData = [],
-  pinnedBottomData = [],
-  gridTemplateColumns,
-  headerHeight = 36,
-  rowClassName,
-  rowStyle,
-  bodyGridRow = 2,
-  onEdit,
-  editingCell,
-  onEditComplete,
-  enableDynamicRowHeight = false,
-  onRowHeightChange,
-  columnGridIndexMap,
-  cellStyleFn,
-  onRowDragStart,
-  enableRowAnimation = false,
-  onGroupToggle,
-  groupAccentColor,
-  onTreeToggle,
-  treeIndentSize = 20,
-}) => {
-  const virtualItems = rowVirtualizer.getVirtualItems();
-  const totalSize = rowVirtualizer.getTotalSize();
-  const selectedKeySet = useMemo(
-    () => new Set(normalizedSelectedKeys),
-    [normalizedSelectedKeys],
-  );
-
-  const safeData = data ?? [];
-  const safeColumns = orderedColumns ?? [];
-
-  const firstDataColIndex = useMemo(() => {
-    const systemKeys = new Set(["__select__", "__expand__", "__drag__"]);
-    return safeColumns.findIndex((c) => !systemKeys.has(c.key));
-  }, [safeColumns]);
-
-  const allDataForSelection = useMemo(() => {
-    if (pinnedTopData.length === 0 && pinnedBottomData.length === 0)
-      return safeData;
-    return [...pinnedTopData, ...safeData, ...pinnedBottomData];
-  }, [pinnedTopData, safeData, pinnedBottomData]);
-
-  const pinnedRowBg = (styles as any)?.pinnedRowBg ?? (styles as any)?.pinnedBg;
-
-  const columnStyles = useMemo(() => {
-    return safeColumns.map((col, colIndex) => {
-      const stickyOffset = columnOffsets.get(col.key);
-      const isPinned = Boolean(col.pinned);
-
-      let zIndex = 0;
-      if (col.key === "__select__" || col.key === "__expand__") zIndex = 11;
-      else if (isPinned) zIndex = 2;
-
-      const gridCol = columnGridIndexMap?.get(col.key) ?? colIndex + 1;
-
-      const style: React.CSSProperties = {
-        gridColumn: gridCol,
-        gridRow: bodyGridRow,
-        height: `${totalSize}px`,
-        position: isPinned ? "sticky" : "relative",
-        zIndex,
-      };
-
-      if (col.pinned === "left" && stickyOffset !== undefined)
-        style.left = `${stickyOffset}px`;
-      else if (col.pinned === "right" && stickyOffset !== undefined)
-        style.right = `${stickyOffset}px`;
-
-      if (isPinned) {
-        if (styles?.pinnedCell) Object.assign(style, styles.pinnedCell);
-      }
-
-      return { key: col.key, style, isPinned };
-    });
-  }, [safeColumns, columnOffsets, totalSize, styles, bodyGridRow, columnGridIndexMap]);
-
-  if (safeData.length === 0 || safeColumns.length === 0) return null;
+  }
 
   return (
-    <>
-      {columnStyles.map((colStyle, colIndex) => {
-        const col = safeColumns[colIndex];
-        if (!col) return null;
-        const hasRender = !!col.render;
+    <div
+      role="gridcell"
+      aria-colindex={layout.gridColumn}
+      data-bt-cell=""
+      data-column-key={col.key}
+      data-bt-pinned={layout.pinned || undefined}
+      className={cx(
+        !system && col.className,
+        classNames?.cell,
+        layout.pinned && classNames?.pinnedCell,
+        extraClass,
+      )}
+      style={style}
+    >
+      {content}
+    </div>
+  );
+}
 
+// ─── Rows ───────────────────────────────────────────────────────────────────
+
+interface RowProps {
+  record: DataRecord;
+  index: number;
+  section: Section;
+  rowKey: string;
+  /** Pixel offset for virtualized rows; undefined for statically-positioned pinned rows. */
+  top?: number;
+  isSelected: boolean;
+  isExpanded: boolean;
+  editingColumnKey: string | null;
+  measure?: (el: Element | null) => void;
+}
+
+const Row = React.memo(function Row({
+  record,
+  index,
+  section,
+  rowKey,
+  top,
+  isSelected,
+  isExpanded,
+  editingColumnKey,
+  measure,
+}: RowProps) {
+  const ctx = useBody();
+  const { classNames, styles, rowHeight } = ctx;
+  const shimmer = !!ctx.isLoading || isShimmerRow(record);
+  const virtual = top !== undefined;
+
+  const positioning: CSSProperties = virtual
+    ? {
+        position: "absolute",
+        top,
+        left: 0,
+        width: "100%",
+        ...(ctx.enableRowAnimation ? { transition: "top 0.2s ease" } : null),
+      }
+    : { position: "relative", width: "100%" };
+
+  if (isGroupHeader(record)) {
+    return <GroupRow record={record} index={index} rowKey={rowKey} positioning={positioning} measure={measure} />;
+  }
+
+  let rowCls: string | undefined;
+  let rowSty: CSSProperties | undefined;
+  if (!shimmer) {
+    try {
+      rowCls = ctx.rowClassName?.(record, index);
+    } catch (err) {
+      warnOnce("rowClassName", `rowClassName threw: ${String(err)}`);
+    }
+    try {
+      rowSty = ctx.rowStyle?.(record, index);
+    } catch (err) {
+      warnOnce("rowStyle", `rowStyle threw: ${String(err)}`);
+    }
+  }
+  const [restStyle, rowBg] = splitRowStyle(rowSty);
+  const expanded = isExpanded && !shimmer && !!ctx.expansion && ctx.expansion.canExpand(record);
+
+  let expandedContent: React.ReactNode = null;
+  if (expanded) {
+    try {
+      expandedContent = ctx.expansion!.render(record, index);
+    } catch (err) {
+      warnOnce("expandedRowRender", `expandedRowRender threw: ${String(err)}`);
+    }
+  }
+
+  return (
+    <div
+      ref={measure}
+      role="row"
+      data-bt-row=""
+      data-bt-section={section}
+      data-row-key={rowKey}
+      data-index={index}
+      data-bt-static={shimmer ? "" : undefined}
+      data-bt-pinned-row={section !== "body" ? "" : undefined}
+      aria-rowindex={section === "body" ? (ctx.headerRowCount ?? 1) + index + 1 : undefined}
+      aria-selected={ctx.selection && !shimmer ? isSelected : undefined}
+      aria-expanded={ctx.expansion && !shimmer && ctx.expansion.canExpand(record) ? expanded : undefined}
+      className={cx(classNames?.row, section !== "body" && classNames?.pinnedRow, rowCls)}
+      style={{
+        ...positioning,
+        display: "grid",
+        gridTemplateColumns: ctx.gridTemplateColumns,
+        gridTemplateRows: ctx.enableDynamicRowHeight
+          ? `minmax(${rowHeight}px, auto) auto`
+          : `${rowHeight}px auto`,
+        ...styles?.row,
+        ...(section !== "body" ? styles?.pinnedRow : undefined),
+        ...restStyle,
+        ...(rowBg ? ({ "--bt-row-bg": rowBg } as CSSProperties) : undefined),
+      }}
+    >
+      {ctx.orderedColumns.map((col) => {
+        const pinned = col.pinned || false;
         return (
-          <div
-            key={`spacer-${colStyle.key}`}
-            {...(colStyle.isPinned ? { "data-bt-pinned": "" } : {})}
-            style={colStyle.style}
-          >
-            {virtualItems.map((virtualRow: VirtualItem) => {
-              const row = safeData[virtualRow.index];
-              if (row == null) return null;
-
-              const isGroupHeader = !!(row as any).__bt_group_header__;
-              if (isGroupHeader) {
-                const gk = (row as any).__bt_group_key__ as string;
-                const gv = (row as any).__bt_group_value__;
-                const gCount = (row as any).__bt_group_count__ as number;
-                const gCollapsed = (row as any).__bt_group_collapsed__ as boolean;
-                const gAggregates = ((row as any).__bt_group_aggregates__ ?? {}) as Record<string, unknown>;
-
-                if (colIndex === 0) {
-                  return (
-                    <div
-                      key={`group-${gk}`}
-                      data-bt-group-header={gk}
-                      className={classNames?.groupHeader ?? ""}
-                      style={{
-                        position: "absolute",
-                        top: `${virtualRow.start}px`,
-                        left: 0,
-                        right: 0,
-                        height: `${virtualRow.size}px`,
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        paddingLeft: 8,
-                        paddingRight: 8,
-                        fontSize: "inherit",
-                        fontWeight: 600,
-                        cursor: "pointer",
-                        borderBottom: "1px solid rgba(128,128,128,0.2)",
-                        background: `linear-gradient(90deg, ${groupAccentColor ?? "#6366f1"}08, transparent)`,
-                        gridColumn: "1 / -1",
-                        userSelect: "none",
-                        ...styles?.groupHeader,
-                      }}
-                      onClick={() => onGroupToggle?.(gk)}
-                    >
-                      <span style={{
-                        display: "inline-flex",
-                        transform: gCollapsed ? "rotate(-90deg)" : "rotate(0deg)",
-                        transition: "transform 0.15s ease",
-                        fontSize: "0.75em",
-                      }}>
-                        ▼
-                      </span>
-                      <span>{String(gv ?? gk)}</span>
-                      <span style={{ opacity: 0.5, fontWeight: 400 }}>({gCount})</span>
-                      {Object.entries(gAggregates).map(([k, v]) => (
-                        <span key={k} style={{ opacity: 0.6, fontWeight: 400, marginLeft: 4 }}>
-                          {k}: {String(v ?? "")}
-                        </span>
-                      ))}
-                    </div>
-                  );
-                }
-                return null;
-              }
-
-              const tLevel = (row as any).__bt_tree_level__ as number | undefined;
-              const tHasChildren = (row as any).__bt_tree_has_children__ as boolean | undefined;
-              const tExpanded = (row as any).__bt_tree_expanded__ as boolean | undefined;
-              const tKey = (row as any).__bt_tree_key__ as React.Key | undefined;
-
-              const rowKey = getRowKey
-                ? getRowKey(row, virtualRow.index)
-                : String(virtualRow.index);
-              const isSelected = selectedKeySet.has(rowKey);
-              const isExpanded = resolvedExpandedKeys?.has(rowKey) ?? false;
-              const cellValue =
-                col.dataIndex != null ? row[col.dataIndex] : undefined;
-              const isRowShimmer = isLoading || rowKey.startsWith("__shimmer_");
-
-              let rowCls = "";
-              try {
-                rowCls = rowClassName
-                  ? rowClassName(row, virtualRow.index)
-                  : "";
-              } catch {
-                /* ignore */
-              }
-              let rowSty: React.CSSProperties | undefined;
-              try {
-                rowSty = rowStyle ? rowStyle(row, virtualRow.index) : undefined;
-              } catch {
-                /* ignore */
-              }
-
-              return (
-                <div
-                  key={`${rowKey}-${col.key}`}
-                  data-row-key={rowKey}
-                  data-row-index={virtualRow.index}
-                  data-column-key={col.key}
-                  data-bt-cell=""
-                  data-selected={isSelected || undefined}
-                  className={rowCls || undefined}
-                  style={{
-                    position: "absolute",
-                    top: `${virtualRow.start}px`,
-                    left: 0,
-                    right: 0,
-                    height: enableDynamicRowHeight
-                      ? undefined
-                      : `${virtualRow.size}px`,
-                    minHeight: enableDynamicRowHeight
-                      ? `${rowHeight}px`
-                      : undefined,
-                    ...(enableRowAnimation ? { transition: "top 0.2s ease, opacity 0.2s ease" } : {}),
-                  }}
-                >
-                  {col.key === "__drag__" && onRowDragStart ? (
-                    <div
-                      style={{
-                        height: `${rowHeight}px`,
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "center",
-                        borderBottom: "1px solid rgba(128,128,128,0.2)",
-                        ...rowSty,
-                      }}
-                    >
-                      <span
-                        data-bt-row-grip=""
-                        onPointerDown={(e) => {
-                          if (e.button !== 0) return;
-                          onRowDragStart(virtualRow.index, e);
-                        }}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          touchAction: "none",
-                          width: "100%",
-                          height: "100%",
-                        }}
-                      >
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/></svg>
-                      </span>
-                    </div>
-                  ) : enableDynamicRowHeight &&
-                  onRowHeightChange &&
-                  colIndex === 0 ? (
-                    <DynamicRowMeasurer
-                      index={virtualRow.index}
-                      onHeightChange={onRowHeightChange}
-                    >
-                      <div
-                        style={{
-                          minHeight: `${rowHeight}px`,
-                          position: "relative",
-                          ...rowSty,
-                        }}
-                      >
-                        <Cell
-                          value={cellValue}
-                          record={row}
-                          column={col}
-                          rowIndex={virtualRow.index}
-                          classNames={classNames}
-                          styles={styles}
-                          isSelected={isSelected}
-                          isExpanded={isExpanded}
-                          rowSelection={rowSelection}
-                          normalizedSelectedKeys={normalizedSelectedKeys}
-                          rowKey={rowKey}
-                          allData={allDataForSelection}
-                          getRowKey={getRowKey}
-                          getRawRowKey={getRawRowKey}
-                          accentColor={accentColor}
-                          isLoading={isRowShimmer}
-                          onEdit={onEdit}
-                          isEditing={
-                            editingCell?.rowKey === rowKey &&
-                            editingCell?.columnKey === col.key
-                          }
-                          onEditComplete={onEditComplete}
-                          cellStyleFn={cellStyleFn}
-                          treeLevel={tLevel}
-                          treeHasChildren={tHasChildren}
-                          treeExpanded={tExpanded}
-                          treeIndentSize={treeIndentSize}
-                          onTreeToggle={onTreeToggle}
-                          treeKey={tKey}
-                          isFirstDataCol={colIndex === firstDataColIndex}
-                        />
-                      </div>
-                    </DynamicRowMeasurer>
-                  ) : (
-                    <div
-                      style={{
-                        height: enableDynamicRowHeight
-                          ? undefined
-                          : `${rowHeight}px`,
-                        minHeight: enableDynamicRowHeight
-                          ? `${rowHeight}px`
-                          : undefined,
-                        position: "relative",
-                        ...rowSty,
-                      }}
-                    >
-                      <Cell
-                        value={cellValue}
-                        record={row}
-                        column={col}
-                        rowIndex={virtualRow.index}
-                        classNames={classNames}
-                        styles={styles}
-                        isSelected={isSelected}
-                        isExpanded={isExpanded}
-                        rowSelection={rowSelection}
-                        normalizedSelectedKeys={normalizedSelectedKeys}
-                        rowKey={rowKey}
-                        allData={allDataForSelection}
-                        getRowKey={getRowKey}
-                        getRawRowKey={getRawRowKey}
-                        accentColor={accentColor}
-                        isLoading={isRowShimmer}
-                        onEdit={onEdit}
-                        isEditing={
-                          editingCell?.rowKey === rowKey &&
-                          editingCell?.columnKey === col.key
-                        }
-                        onEditComplete={onEditComplete}
-                        cellStyleFn={cellStyleFn}
-                        treeLevel={tLevel}
-                        treeHasChildren={tHasChildren}
-                        treeExpanded={tExpanded}
-                        treeIndentSize={treeIndentSize}
-                        onTreeToggle={onTreeToggle}
-                        treeKey={tKey}
-                        isFirstDataCol={colIndex === firstDataColIndex}
-                      />
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+          <Cell
+            key={col.key}
+            col={col}
+            layout={{
+              gridColumn: ctx.columnGridIndexMap.get(col.key) ?? 1,
+              pinned,
+              offset: pinned ? ctx.columnOffsets.get(col.key) : undefined,
+              edge:
+                col.key === ctx.pinEdges.left ? "left" : col.key === ctx.pinEdges.right ? "right" : undefined,
+            }}
+            record={record}
+            rowKey={rowKey}
+            rowIndex={index}
+            isSelected={isSelected}
+            isExpanded={isExpanded}
+            isEditing={editingColumnKey === col.key}
+            shimmer={shimmer}
+          />
         );
       })}
-
-      {expandable && (
-        <div
-          style={{
-            gridColumn: "1 / -1",
-            gridRow: bodyGridRow,
-            height: `${totalSize}px`,
-            position: "relative",
-            // Must stay below the sticky header (zIndex 10 / pinned 13) so
-            // the header always renders on top when the body scrolls.
-            zIndex: 2,
-            pointerEvents: "none",
-          }}
-        >
-          {virtualItems.map((virtualRow: VirtualItem) => {
-            const row = safeData[virtualRow.index];
-            if (row == null) return null;
-            const rk = getRowKey
-              ? getRowKey(row, virtualRow.index)
-              : String(virtualRow.index);
-
-            if (!(resolvedExpandedKeys?.has(rk) ?? false)) return null;
-
-            let expandedRenderResult: React.ReactNode = null;
-            try {
-              expandedRenderResult = expandable.expandedRowRender(
-                row,
-                virtualRow.index,
-                0,
-                true,
-              );
-            } catch {
-              /* gracefully swallow render errors in expanded content */
-            }
-
-            const expandedContent = (
-              <div
-                className={classNames?.expandedRow ?? ""}
-                style={{
-                  position: "sticky",
-                  left: 0,
-                  zIndex: 1,
-                  width:
-                    scrollAreaWidth && scrollAreaWidth > 0
-                      ? `${scrollAreaWidth}px`
-                      : "100%",
-                  overflow: "auto",
-                  pointerEvents: "auto",
-                  borderBottom: "1px solid rgba(128,128,128,0.2)",
-                  backgroundColor: "rgba(128,128,128,0.06)",
-                  padding: 20,
-                  ...(maxExpandedRowHeight
-                    ? { maxHeight: `${maxExpandedRowHeight}px` }
-                    : undefined),
-                  ...styles?.expandedRow,
-                }}
-              >
-                {expandedRenderResult}
-              </div>
-            );
-
-            return (
-              <div
-                key={`expanded-${rk}`}
-                style={{
-                  position: "absolute",
-                  top: virtualRow.start + rowHeight,
-                  left: 0,
-                  right: 0,
-                }}
-              >
-                {onExpandedRowResize ? (
-                  <MeasuredExpandedRow
-                    rowKey={rk}
-                    onResize={onExpandedRowResize}
-                  >
-                    {expandedContent}
-                  </MeasuredExpandedRow>
-                ) : (
-                  expandedContent
-                )}
-              </div>
-            );
-          })}
+      {expanded && (
+        <div style={{ gridColumn: "1 / -1", gridRow: 2, minWidth: 0 }}>
+          <div
+            className={classNames?.expandedRow}
+            style={{
+              position: "sticky",
+              left: 0,
+              zIndex: Z_PINNED_CELL + 1,
+              width: ctx.scrollAreaWidth > 0 ? ctx.scrollAreaWidth : "100%",
+              boxSizing: "border-box",
+              padding: 20,
+              overflow: "auto",
+              backgroundColor: v("expandedRowBg"),
+              borderBottom: `1px solid ${v("border")}`,
+              ...(ctx.expansion!.maxHeight ? { maxHeight: ctx.expansion!.maxHeight } : null),
+              ...styles?.expandedRow,
+            }}
+          >
+            {expandedContent}
+          </div>
         </div>
       )}
+    </div>
+  );
+});
 
-      {pinnedTopData.length > 0 && (
+function formatAggregate(value: unknown): string {
+  if (typeof value === "number") {
+    return Number.isInteger(value) ? value.toLocaleString() : value.toLocaleString(undefined, { maximumFractionDigits: 2 });
+  }
+  return value == null ? "–" : String(value);
+}
+
+function GroupRow({
+  record,
+  index,
+  rowKey,
+  positioning,
+  measure,
+}: {
+  record: DataRecord & GroupHeaderRecord;
+  index: number;
+  rowKey: string;
+  positioning: CSSProperties;
+  measure?: (el: Element | null) => void;
+}) {
+  const ctx = useBody();
+  const { classNames, styles, grouping } = ctx;
+  const gk = record.__bt_group_key__;
+  const collapsed = record.__bt_group_collapsed__;
+  const rows = record.__bt_group_rows__;
+  const aggregates = record.__bt_group_aggregates__;
+  const value = record.__bt_group_value__;
+  const toggle = () => grouping?.onToggle(gk);
+
+  const custom = grouping?.render?.(gk, value, rows, aggregates, collapsed);
+
+  return (
+    <div
+      ref={measure}
+      role="row"
+      data-bt-row=""
+      data-bt-static=""
+      data-bt-section="body"
+      data-row-key={rowKey}
+      data-index={index}
+      data-bt-group-header={gk}
+      aria-rowindex={(ctx.headerRowCount ?? 1) + index + 1}
+      aria-expanded={!collapsed}
+      style={{ ...positioning, height: ctx.enableDynamicRowHeight ? undefined : ctx.rowHeight, minHeight: ctx.rowHeight }}
+    >
+      <div
+        role="gridcell"
+        aria-colspan={ctx.orderedColumns.length}
+        className={classNames?.groupHeader}
+        onClick={toggle}
+        style={{
+          height: "100%",
+          minHeight: ctx.rowHeight,
+          boxSizing: "border-box",
+          borderBottom: `1px solid ${v("border")}`,
+          background: v("groupHeaderBg"),
+          cursor: "pointer",
+          userSelect: "none",
+          ...styles?.groupHeader,
+        }}
+      >
         <div
           style={{
-            gridColumn: "1 / -1",
-            gridRow: bodyGridRow,
-            height: `${totalSize}px`,
-            position: "relative",
-            zIndex: 20,
-            pointerEvents: "none",
+            position: "sticky",
+            left: 0,
+            display: "flex",
+            alignItems: "center",
+            gap: 8,
+            width: ctx.scrollAreaWidth > 0 ? ctx.scrollAreaWidth : "100%",
+            height: "100%",
+            minHeight: ctx.rowHeight,
+            boxSizing: "border-box",
+            padding: "0 8px",
+            overflow: "hidden",
+            whiteSpace: "nowrap",
           }}
         >
+          <button
+            type="button"
+            data-bt-focusable=""
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? ctx.locale.expandRow : ctx.locale.collapseRow}
+            onClick={(e) => {
+              e.stopPropagation();
+              toggle();
+            }}
+            style={{ ...TOGGLE_BUTTON, color: v("accent") }}
+          >
+            <Chevron expanded={!collapsed} />
+          </button>
+          {custom ?? (
+            <>
+              <span style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
+                {String(value ?? gk)}
+              </span>
+              <span style={{ color: v("textMuted"), flexShrink: 0 }}>({rows.length})</span>
+              {Object.entries(aggregates).map(([k, agg]) => (
+                <span key={k} style={{ color: v("textMuted"), flexShrink: 0, marginLeft: 4 }}>
+                  {grouping?.aggregateLabel(k) ?? k}:{" "}
+                  <span style={{ color: v("text"), fontWeight: 500 }}>{formatAggregate(agg)}</span>
+                </span>
+              ))}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ─── Body ───────────────────────────────────────────────────────────────────
+
+const TableBody: React.FC<TableBodyProps> = (props) => {
+  const {
+    data,
+    orderedColumns,
+    rowVirtualizer,
+    measureRows,
+    bodyGridRow,
+    headerHeight,
+    getRowKey,
+    selectedKeys,
+    expandedKeys,
+    pinnedTopData = EMPTY,
+    pinnedBottomData = EMPTY,
+    onPinnedHeightChange,
+    editing,
+  } = props;
+
+  const firstDataColumnKey = useMemo(
+    () => orderedColumns.find((c) => !isSystemKey(c.key))?.key,
+    [orderedColumns],
+  );
+  const ctx = useMemo<BodyContextValue>(
+    () => ({ ...props, firstDataColumnKey, locale: props.locale ?? defaultLocale }),
+    // Rows only depend on these; `data`, selection and the virtualizer are passed per row.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      orderedColumns,
+      firstDataColumnKey,
+      props.columnGridIndexMap,
+      props.columnOffsets,
+      props.pinEdges,
+      props.gridTemplateColumns,
+      props.scrollAreaWidth,
+      props.rowHeight,
+      props.enableDynamicRowHeight,
+      props.isLoading,
+      props.selection,
+      props.expansion,
+      props.tree,
+      props.grouping,
+      props.editing,
+      props.rowDrag,
+      props.rowClassName,
+      props.rowStyle,
+      props.cellStyle,
+      props.cellClassName,
+      props.classNames,
+      props.styles,
+      props.icons,
+      props.locale,
+      props.enableRowAnimation,
+      props.headerRowCount,
+    ],
+  );
+
+  const topRef = useRef<HTMLDivElement>(null);
+  const bottomRef = useRef<HTMLDivElement>(null);
+  const reportRef = useRef(onPinnedHeightChange);
+  reportRef.current = onPinnedHeightChange;
+  const hasTop = pinnedTopData.length > 0;
+  const hasBottom = pinnedBottomData.length > 0;
+  useIsomorphicLayoutEffect(() => {
+    const report = () =>
+      reportRef.current?.(topRef.current?.offsetHeight ?? 0, bottomRef.current?.offsetHeight ?? 0);
+    report();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(report);
+    if (topRef.current) ro.observe(topRef.current);
+    if (bottomRef.current) ro.observe(bottomRef.current);
+    return () => ro.disconnect();
+  }, [hasTop, hasBottom]);
+
+  const totalSize = rowVirtualizer.getTotalSize();
+  const virtualItems = rowVirtualizer.getVirtualItems();
+  const editingCell = editing?.cell ?? null;
+
+  const renderRow = (record: DataRecord, index: number, section: Section, item?: VirtualItem) => {
+    const rowKey = getRowKey(record, index);
+    return (
+      <Row
+        key={`${section}:${rowKey}`}
+        record={record}
+        index={index}
+        section={section}
+        rowKey={rowKey}
+        top={item?.start}
+        isSelected={!!selectedKeys?.has(rowKey)}
+        isExpanded={!!expandedKeys?.has(rowKey)}
+        editingColumnKey={editingCell?.rowKey === rowKey ? editingCell.columnKey : null}
+        measure={item && measureRows ? rowVirtualizer.measureElement : undefined}
+      />
+    );
+  };
+
+  if (orderedColumns.length === 0) return null;
+
+  const overlay: CSSProperties = {
+    gridColumn: "1 / -1",
+    gridRow: bodyGridRow,
+    position: "relative",
+    zIndex: Z_PINNED_ROWS,
+    pointerEvents: "none",
+    minWidth: 0,
+  };
+
+  return (
+    <BodyContext.Provider value={ctx}>
+      <div
+        role="rowgroup"
+        data-bt-body=""
+        style={{
+          gridColumn: "1 / -1",
+          gridRow: bodyGridRow,
+          position: "relative",
+          height: totalSize,
+          minWidth: 0,
+        }}
+      >
+        {virtualItems.map((item) => {
+          const record = data[item.index];
+          return record == null ? null : renderRow(record, item.index, "body", item);
+        })}
+      </div>
+
+      {hasTop && (
+        <div style={overlay}>
           <div
+            ref={topRef}
+            role="rowgroup"
             style={{
               position: "sticky",
               top: headerHeight,
@@ -1184,260 +1056,32 @@ const TableBody: React.FC<TableBodyProps> = ({
               boxShadow: "0 2px 6px -1px rgba(0,0,0,0.08)",
             }}
           >
-            {pinnedTopData.map((row, rowIdx) => {
-              if (row == null) return null;
-              const rk = getRowKey ? getRowKey(row, rowIdx) : String(rowIdx);
-              const isSelected = selectedKeySet.has(rk);
-              const isExpanded = resolvedExpandedKeys?.has(rk) ?? false;
-
-              let rowCls = "";
-              try {
-                rowCls = rowClassName ? rowClassName(row, rowIdx) : "";
-              } catch {
-                /* ignore */
-              }
-              let rowSty: React.CSSProperties | undefined;
-              try {
-                rowSty = rowStyle ? rowStyle(row, rowIdx) : undefined;
-              } catch {
-                /* ignore */
-              }
-
-              return (
-                <div
-                  key={`pinned-top-${rk}`}
-                  className={
-                    `${classNames?.pinnedRow ?? ""} ${rowCls}`.trim() ||
-                    undefined
-                  }
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: gridTemplateColumns ?? "",
-                    minWidth: totalTableWidth
-                      ? `${totalTableWidth}px`
-                      : undefined,
-                    ...styles?.pinnedRow,
-                    ...rowSty,
-                  }}
-                >
-                  {safeColumns.map((col) => {
-                    const cellValue =
-                      col.dataIndex != null ? row[col.dataIndex] : undefined;
-                    const stickyOffset = columnOffsets.get(col.key);
-                    const isPinned = Boolean(col.pinned);
-                    let zIndex = 0;
-                    if (col.key === "__select__" || col.key === "__expand__")
-                      zIndex = 11;
-                    else if (isPinned) zIndex = 2;
-
-                    return (
-                      <div
-                        key={col.key}
-                        data-row-key={rk}
-                        data-column-key={col.key}
-                        data-bt-cell=""
-                        data-selected={isSelected || undefined}
-                        style={{
-                          position: isPinned ? "sticky" : "relative",
-                          ...(col.pinned === "left" &&
-                          stickyOffset !== undefined
-                            ? { left: `${stickyOffset}px` }
-                            : {}),
-                          ...(col.pinned === "right" &&
-                          stickyOffset !== undefined
-                            ? { right: `${stickyOffset}px` }
-                            : {}),
-                          zIndex,
-                          backgroundColor: pinnedRowBg,
-                          backdropFilter: "blur(12px)",
-                          WebkitBackdropFilter: "blur(12px)",
-                          ...(isPinned && styles?.pinnedCell
-                            ? styles.pinnedCell
-                            : {}),
-                        }}
-                      >
-                        <div
-                          style={{
-                            height: `${rowHeight}px`,
-                            position: "relative",
-                          }}
-                        >
-                          <Cell
-                            value={cellValue}
-                            record={row}
-                            column={col}
-                            rowIndex={rowIdx}
-                            classNames={classNames}
-                            styles={styles}
-                            isSelected={isSelected}
-                            isExpanded={isExpanded}
-                            rowSelection={rowSelection}
-                            normalizedSelectedKeys={normalizedSelectedKeys}
-                            rowKey={rk}
-                            allData={allDataForSelection}
-                            getRowKey={getRowKey}
-                            getRawRowKey={getRawRowKey}
-                            accentColor={accentColor}
-                            isLoading={false}
-                            onEdit={onEdit}
-                            isEditing={
-                              editingCell?.rowKey === rk &&
-                              editingCell?.columnKey === col.key
-                            }
-                            onEditComplete={onEditComplete}
-                            cellStyleFn={cellStyleFn}
-                            isFirstDataCol={false}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })}
+            {pinnedTopData.map((record, i) => renderRow(record, i, "top"))}
           </div>
         </div>
       )}
 
-      {pinnedBottomData.length > 0 && (
-        <div
-          style={{
-            gridColumn: "1 / -1",
-            gridRow: bodyGridRow,
-            height: `${totalSize}px`,
-            position: "relative",
-            zIndex: 20,
-            pointerEvents: "none",
-            display: "flex",
-            flexDirection: "column",
-          }}
-        >
+      {hasBottom && (
+        <div style={{ ...overlay, display: "flex", flexDirection: "column", justifyContent: "flex-end" }}>
           <div
+            ref={bottomRef}
+            role="rowgroup"
             style={{
-              marginTop: "auto",
               position: "sticky",
               bottom: 0,
               pointerEvents: "auto",
               boxShadow: "0 -2px 6px -1px rgba(0,0,0,0.08)",
             }}
           >
-            {pinnedBottomData.map((row, rowIdx) => {
-              if (row == null) return null;
-              const rk = getRowKey ? getRowKey(row, rowIdx) : String(rowIdx);
-              const isSelected = selectedKeySet.has(rk);
-              const isExpanded = resolvedExpandedKeys?.has(rk) ?? false;
-
-              let rowCls = "";
-              try {
-                rowCls = rowClassName ? rowClassName(row, rowIdx) : "";
-              } catch {
-                /* ignore */
-              }
-              let rowSty: React.CSSProperties | undefined;
-              try {
-                rowSty = rowStyle ? rowStyle(row, rowIdx) : undefined;
-              } catch {
-                /* ignore */
-              }
-
-              return (
-                <div
-                  key={`pinned-bottom-${rk}`}
-                  className={
-                    `${classNames?.pinnedRow ?? ""} ${rowCls}`.trim() ||
-                    undefined
-                  }
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: gridTemplateColumns ?? "",
-                    minWidth: totalTableWidth
-                      ? `${totalTableWidth}px`
-                      : undefined,
-                    ...styles?.pinnedRow,
-                    ...rowSty,
-                  }}
-                >
-                  {safeColumns.map((col) => {
-                    const cellValue =
-                      col.dataIndex != null ? row[col.dataIndex] : undefined;
-                    const stickyOffset = columnOffsets.get(col.key);
-                    const isPinned = Boolean(col.pinned);
-                    let zIndex = 0;
-                    if (col.key === "__select__" || col.key === "__expand__")
-                      zIndex = 11;
-                    else if (isPinned) zIndex = 2;
-
-                    return (
-                      <div
-                        key={col.key}
-                        data-row-key={rk}
-                        data-column-key={col.key}
-                        data-bt-cell=""
-                        data-selected={isSelected || undefined}
-                        style={{
-                          position: isPinned ? "sticky" : "relative",
-                          ...(col.pinned === "left" &&
-                          stickyOffset !== undefined
-                            ? { left: `${stickyOffset}px` }
-                            : {}),
-                          ...(col.pinned === "right" &&
-                          stickyOffset !== undefined
-                            ? { right: `${stickyOffset}px` }
-                            : {}),
-                          zIndex,
-                          backgroundColor: pinnedRowBg,
-                          backdropFilter: "blur(12px)",
-                          WebkitBackdropFilter: "blur(12px)",
-                          ...(isPinned && styles?.pinnedCell
-                            ? styles.pinnedCell
-                            : {}),
-                        }}
-                      >
-                        <div
-                          style={{
-                            height: `${rowHeight}px`,
-                            position: "relative",
-                          }}
-                        >
-                          <Cell
-                            value={cellValue}
-                            record={row}
-                            column={col}
-                            rowIndex={rowIdx}
-                            classNames={classNames}
-                            styles={styles}
-                            isSelected={isSelected}
-                            isExpanded={isExpanded}
-                            rowSelection={rowSelection}
-                            normalizedSelectedKeys={normalizedSelectedKeys}
-                            rowKey={rk}
-                            allData={allDataForSelection}
-                            getRowKey={getRowKey}
-                            getRawRowKey={getRawRowKey}
-                            accentColor={accentColor}
-                            isLoading={false}
-                            onEdit={onEdit}
-                            isEditing={
-                              editingCell?.rowKey === rk &&
-                              editingCell?.columnKey === col.key
-                            }
-                            onEditComplete={onEditComplete}
-                            cellStyleFn={cellStyleFn}
-                            isFirstDataCol={false}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })}
+            {pinnedBottomData.map((record, i) => renderRow(record, i, "bottom"))}
           </div>
         </div>
       )}
-    </>
+    </BodyContext.Provider>
   );
 };
+
+const EMPTY: DataRecord[] = [];
 
 TableBody.displayName = "TableBody";
 

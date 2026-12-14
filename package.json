@@ -6,6 +6,7 @@
   "main": "./dist/index.js",
   "module": "./dist/index.mjs",
   "types": "./dist/index.d.ts",
+  "sideEffects": false,
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -21,7 +22,10 @@
   "scripts": {
     "dev": "npm install --prefix playground && npm run dev --prefix playground",
     "build": "tsup",
-    "prepublishOnly": "npm run build"
+    "typecheck": "tsc --noEmit -p . && tsc -p tsconfig.test.json && tsc -p playground",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run test && npm run build",
+    "prepublishOnly": "npm run check"
   },
   "peerDependencies": {
     "@tanstack/react-virtual": "^3.13.22",
@@ -29,9 +33,15 @@
     "react-dom": ">=18"
   },
   "devDependencies": {
-    "@types/react": "^18.0.0",
-    "@types/react-dom": "^19.2.3",
+    "@tanstack/react-virtual": "^3.13.22",
+    "@testing-library/react": "^16.1.0",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "jsdom": "^25.0.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
     "tsup": "^8.0.0",
-    "typescript": "^5.0.0"
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
   }
 }

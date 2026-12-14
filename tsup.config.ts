@@ -7,7 +7,11 @@ export default defineConfig({
   sourcemap: false,
   clean: true,
   minify: true,
-  treeshake: true,
+  // esbuild already tree-shakes; the extra Rollup pass would strip the "use client" banner.
+  treeshake: false,
+  // Bundling strips per-file "use client" directives; re-add one so the
+  // package works in React Server Components apps (Next.js App Router).
+  banner: { js: '"use client";' },
   external: [
     'react',
     'react-dom',
