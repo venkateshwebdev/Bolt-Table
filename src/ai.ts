@@ -47,7 +47,8 @@ function detectColumnType(
   return { type: "string", sample: sampleStr };
 }
 
-let cachedSchema: { fingerprint: string; prompt: string } | null = null;
+/** Prompt cache keyed by the data array identity, so tables never share or reuse stale prompts. */
+const promptCache = new WeakMap<object, { fingerprint: string; prompt: string }>();
 
 function buildSchemaFingerprint<T extends DataRecord>(
   columns: ColumnType<T>[],
@@ -64,8 +65,9 @@ export function buildSystemPrompt<T extends DataRecord>(
   data: T[],
 ): string {
   const fingerprint = buildSchemaFingerprint(columns, data.length);
-  if (cachedSchema?.fingerprint === fingerprint) {
-    return cachedSchema.prompt;
+  const cached = promptCache.get(data);
+  if (cached?.fingerprint === fingerprint) {
+    return cached.prompt;
   }
 
   const cols = columns.filter((c) => c.key !== "__select__" && c.key !== "__expand__");
@@ -122,7 +124,7 @@ RULES:
 - resizeColumn width: integer pixels (min 40, max 800).
 - Combine multiple ops freely. Message: concise plain English.`;
 
-  cachedSchema = { fingerprint, prompt };
+  promptCache.set(data, { fingerprint, prompt });
   return prompt;
 }
 
@@ -132,7 +134,7 @@ export async function callAI(
   userQuery: string,
   conversationHistory: Array<{ role: "user" | "assistant"; content: string }> = [],
 ): Promise<string> {
-  const { provider, apiKey, model, baseUrl, maxTokens = 1024, temperature = 0.1 } = config;
+  const { provider, apiKey, model, baseUrl, maxTokens, temperature } = config;
 
   if (provider === "openai" || provider === "custom") {
     const url = baseUrl
@@ -154,8 +156,8 @@ export async function callAI(
       body: JSON.stringify({
         model: model ?? "gpt-4o-mini",
         messages,
-        max_tokens: maxTokens,
-        temperature,
+        max_tokens: maxTokens ?? 1024,
+        temperature: temperature ?? 0.1,
       }),
     });
 
@@ -173,6 +175,7 @@ export async function callAI(
       ? `${baseUrl.replace(/\/$/, "")}/messages`
       : "https://api.anthropic.com/v1/messages";
 
+    const useDefaultModel = model == null;
     const res = await fetch(url, {
       method: "POST",
       headers: {
@@ -180,13 +183,18 @@ export async function callAI(
         "x-api-key": apiKey,
         "anthropic-version": "2023-06-01",
         "anthropic-dangerous-direct-browser-access": "true",
+        // Retry on a fallback model if the default model declines the request.
+        ...(useDefaultModel ? { "anthropic-beta": "server-side-fallback-2026-07-01" } : null),
       },
       body: JSON.stringify({
-        model: model ?? "claude-sonnet-4-20250514",
+        model: model ?? "claude-opus-5-5",
         system: systemPrompt,
         messages: [...conversationHistory, { role: "user", content: userQuery }],
-        max_tokens: maxTokens,
-        temperature,
+        // Current models always think; leave room for reasoning plus the JSON answer.
+        max_tokens: maxTokens ?? 16000,
+        // Current Claude models reject sampling parameters; only send one if explicitly configured.
+        ...(temperature != null ? { temperature } : null),
+        ...(useDefaultModel ? { fallbacks: "default" } : null),
       }),
     });
 
@@ -196,6 +204,9 @@ export async function callAI(
     }
 
     const json = await res.json();
+    if (json.stop_reason === "refusal") {
+      throw new Error("The AI declined this request.");
+    }
     const textBlock = json.content?.find(
       (b: { type: string }) => b.type === "text",
     );
@@ -226,9 +237,113 @@ export function parseAIResponse(raw: string): AIResponse {
   }
 
   return {
-    operations: parsed.operations,
-    message: parsed.message ?? "AI operations applied.",
+    operations: sanitizeOperations(parsed.operations),
+    message: typeof parsed.message === "string" ? parsed.message : "AI operations applied.",
   };
+}
+
+// ─── Sanitizing model output ────────────────────────────────────────────────
+
+const OPERATION_TYPES = new Set([
+  "filter",
+  "sort",
+  "rowStyle",
+  "cellStyle",
+  "hideColumns",
+  "showColumns",
+  "resizeColumn",
+  "reorderColumns",
+  "pinColumn",
+  "setPage",
+]);
+
+/** CSS properties the AI may set. Anything else (positioning, content, URLs…) is dropped. */
+const ALLOWED_STYLE_PROPS = new Set([
+  "color",
+  "backgroundColor",
+  "background",
+  "fontWeight",
+  "fontStyle",
+  "textDecoration",
+  "opacity",
+  "borderLeft",
+  "borderRight",
+  "borderTop",
+  "borderBottom",
+  "border",
+  "borderColor",
+  "outline",
+]);
+const UNSAFE_STYLE_VALUE = /url\(|image\(|expression\(|javascript:|@import|[<>{};]/i;
+
+/** Keeps only allow-listed, URL-free style declarations from model output. */
+export function sanitizeStyle(style: unknown): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!style || typeof style !== "object") return out;
+  for (const [prop, value] of Object.entries(style as Record<string, unknown>)) {
+    if (!ALLOWED_STYLE_PROPS.has(prop)) continue;
+    if (typeof value !== "string" && typeof value !== "number") continue;
+    const str = String(value);
+    if (str.length > 120 || UNSAFE_STYLE_VALUE.test(str)) continue;
+    out[prop] = str;
+  }
+  return out;
+}
+
+const asConditions = (c: unknown): AICondition[] =>
+  Array.isArray(c)
+    ? c.filter(
+        (x): x is AICondition =>
+          !!x && typeof x === "object" && typeof (x as AICondition).column === "string" && typeof (x as AICondition).op === "string",
+      )
+    : [];
+
+/** Drops malformed operations so a bad model response can't crash the table. */
+export function sanitizeOperations(ops: unknown[]): AIOperation[] {
+  const out: AIOperation[] = [];
+  for (const raw of ops) {
+    if (!raw || typeof raw !== "object") continue;
+    const op = raw as Record<string, unknown>;
+    if (!OPERATION_TYPES.has(op.type as string)) continue;
+    switch (op.type) {
+      case "filter":
+        out.push({ type: "filter", conditions: asConditions(op.conditions), logic: op.logic === "or" ? "or" : "and" });
+        break;
+      case "rowStyle":
+        out.push({ type: "rowStyle", conditions: asConditions(op.conditions), logic: op.logic === "or" ? "or" : "and", style: sanitizeStyle(op.style) });
+        break;
+      case "cellStyle":
+        if (typeof op.column !== "string") break;
+        out.push({ type: "cellStyle", column: op.column, conditions: asConditions(op.conditions), logic: op.logic === "or" ? "or" : "and", style: sanitizeStyle(op.style) });
+        break;
+      case "sort":
+        if (typeof op.column !== "string") break;
+        out.push({ type: "sort", column: op.column, direction: op.direction === "desc" ? "desc" : "asc" });
+        break;
+      case "hideColumns":
+      case "showColumns":
+        if (!Array.isArray(op.columns)) break;
+        out.push({ type: op.type, columns: op.columns.filter((c): c is string => typeof c === "string") });
+        break;
+      case "resizeColumn":
+        if (typeof op.column !== "string" || !Number.isFinite(Number(op.width))) break;
+        out.push({ type: "resizeColumn", column: op.column, width: Number(op.width) });
+        break;
+      case "reorderColumns":
+        if (!Array.isArray(op.order)) break;
+        out.push({ type: "reorderColumns", order: op.order.filter((c): c is string => typeof c === "string") });
+        break;
+      case "pinColumn":
+        if (typeof op.column !== "string") break;
+        out.push({ type: "pinColumn", column: op.column, pinned: op.pinned === "left" || op.pinned === "right" ? op.pinned : false });
+        break;
+      case "setPage":
+        if (!Number.isFinite(Number(op.page))) break;
+        out.push({ type: "setPage", page: Math.max(1, Math.floor(Number(op.page))) });
+        break;
+    }
+  }
+  return out;
 }
 
 export function evaluateCondition(
@@ -380,7 +495,7 @@ export function applyAIOperations<T extends DataRecord>(
   const pinOps: AIPinColumnOperation[] = [];
   let setPageOp: AISetPageOperation | null = null;
 
-  for (const op of operations) {
+  for (const op of sanitizeOperations(operations)) {
     switch (op.type) {
       case "filter":
         filteredData = applyAIFilter(filteredData, op);

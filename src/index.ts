@@ -2,7 +2,11 @@ export { default as BoltTable } from "./BoltTable";
 export { default as DraggableHeader } from "./DraggableHeader";
 export { default as ResizeOverlay } from "./ResizeOverlay";
 export { default as TableBody } from "./TableBody";
-export type { ClassNamesTypes, StylesTypes } from "./BoltTable";
+export type { BoltTableProps, ClassNamesTypes, StylesTypes } from "./BoltTable";
+export type { BoltTableTheme, BoltTableThemeOverrides } from "./theme";
+export { lightTheme, darkTheme } from "./theme";
+export type { BoltTableLocale } from "./locale";
+export { defaultLocale } from "./locale";
 export type {
   ColumnType,
   ColumnContextMenuItem,
@@ -11,7 +15,9 @@ export type {
   ExpandableConfig,
   PaginationType,
   SortDirection,
+  DataMode,
   DataRecord,
+  RowSelectMethod,
   RowPinningConfig,
   ColumnPersistenceConfig,
   ConditionalFormatRule,

@@ -1,6 +1,8 @@
-'use client';
+"use client";
 
-import React, { forwardRef, useImperativeHandle, useRef } from 'react';
+import { forwardRef, useImperativeHandle, useRef } from "react";
+
+import { v } from "./theme";
 
 export interface ResizeOverlayHandle {
   show: (
@@ -19,172 +21,115 @@ export interface ResizeOverlayHandle {
   hide: () => void;
 }
 
-interface ResizeOverlayCachedState {
-  headerLeftLocal: number;
-  minSize: number;
-  areaLeft: number;
-  areaWidth: number;
-  labelWidth: number;
-  scrollLeft: number;
-}
-
 interface ResizeOverlayProps {
-  /** @default '#1778ff' */
+  /** Line/label color. Defaults to the theme's `resizeLine` token. */
   accentColor?: string;
 }
 
-const ResizeOverlay = forwardRef<ResizeOverlayHandle, ResizeOverlayProps>(
-  ({ accentColor = '#1778ff' }, ref) => {
-    const lineRef = useRef<HTMLDivElement>(null);
-    const labelRef = useRef<HTMLDivElement>(null);
+const LINE_WIDTH = 2;
+const LABEL_GAP = 6;
+const FLIP_MARGIN = 20;
 
-    const stateRef = useRef<ResizeOverlayCachedState>({
-      headerLeftLocal: 0,
-      minSize: 40,
-      areaLeft: 0,
-      areaWidth: 0,
-      labelWidth: 80,
-      scrollLeft: 0,
-    });
+/**
+ * Imperative resize guide (line + column label). Positioned in scroll-content
+ * coordinates so it never triggers React renders while the pointer moves.
+ */
+const ResizeOverlay = forwardRef<ResizeOverlayHandle, ResizeOverlayProps>(({ accentColor }, ref) => {
+  const lineRef = useRef<HTMLDivElement>(null);
+  const labelRef = useRef<HTMLDivElement>(null);
+  const state = useRef({ headerLeftLocal: 0, minSize: 40, areaLeft: 0, areaWidth: 0, labelWidth: 80, scrollLeft: 0 });
 
-    useImperativeHandle(
-      ref,
-      () => ({
-        show(
-          _viewportX: number,
-          columnName: string,
-          areaRect: DOMRect,
-          headerLeftLocal: number,
-          minSize: number,
-          scrollTop: number,
-          scrollLeft: number,
-          initialLineX: number,
-        ) {
-          const line = lineRef.current;
-          const label = labelRef.current;
-          if (!line || !label) return;
+  const placeAt = (localX: number) => {
+    const line = lineRef.current;
+    const label = labelRef.current;
+    if (!line || !label) return;
+    const { headerLeftLocal, minSize, areaWidth, labelWidth, scrollLeft } = state.current;
+    const x = Math.max(localX, headerLeftLocal + minSize);
+    line.style.left = `${x - LINE_WIDTH / 2}px`;
+    const flip = x - scrollLeft + LABEL_GAP + labelWidth + FLIP_MARGIN > areaWidth;
+    label.style.left = `${flip ? x - LABEL_GAP - labelWidth : x + LABEL_GAP}px`;
+  };
 
-          line.style.top = `${scrollTop}px`;
-          line.style.height = `${areaRect.height}px`;
-          line.style.left = `${initialLineX - 2.5}px`;
-          line.style.display = 'block';
+  useImperativeHandle(
+    ref,
+    () => ({
+      show(_viewportX, columnName, areaRect, headerLeftLocal, minSize, scrollTop, scrollLeft, initialLineX) {
+        const line = lineRef.current;
+        const label = labelRef.current;
+        if (!line || !label) return;
+        line.style.top = `${scrollTop}px`;
+        line.style.height = `${areaRect.height}px`;
+        line.style.display = "block";
+        label.textContent = columnName;
+        label.style.top = `${scrollTop + 8}px`;
+        label.style.display = "block";
+        state.current = {
+          headerLeftLocal,
+          minSize,
+          areaLeft: areaRect.left,
+          areaWidth: areaRect.width,
+          labelWidth: label.offsetWidth || 80,
+          scrollLeft,
+        };
+        placeAt(initialLineX);
+      },
+      move(viewportX) {
+        const { areaLeft, scrollLeft } = state.current;
+        placeAt(viewportX - areaLeft + scrollLeft);
+      },
+      hide() {
+        if (lineRef.current) lineRef.current.style.display = "none";
+        if (labelRef.current) labelRef.current.style.display = "none";
+      },
+    }),
+    [],
+  );
 
-          label.textContent = `${columnName}`;
-          label.style.top = `${scrollTop + 8}px`;
-          label.style.left = `${initialLineX + 6}px`;
-          label.style.display = 'block';
+  const color = accentColor ?? v("resizeLine");
 
-          const labelWidth = label.offsetWidth ?? 80;
+  return (
+    <>
+      <div
+        ref={lineRef}
+        aria-hidden="true"
+        style={{
+          display: "none",
+          position: "absolute",
+          top: 0,
+          left: 0,
+          width: LINE_WIDTH,
+          zIndex: 30,
+          pointerEvents: "none",
+          backgroundColor: color,
+          boxShadow: `0 0 4px color-mix(in srgb, ${color} 50%, transparent)`,
+        }}
+      />
+      <div
+        ref={labelRef}
+        aria-hidden="true"
+        style={{
+          display: "none",
+          position: "absolute",
+          top: 8,
+          left: 0,
+          zIndex: 31,
+          pointerEvents: "none",
+          backgroundColor: color,
+          color: v("accentContrast"),
+          fontSize: 11,
+          fontWeight: 600,
+          lineHeight: 1,
+          padding: "4px 8px",
+          borderRadius: 5,
+          whiteSpace: "nowrap",
+          boxShadow: "0 2px 10px rgba(0,0,0,0.2)",
+          userSelect: "none",
+        }}
+      />
+    </>
+  );
+});
 
-          stateRef.current = {
-            headerLeftLocal,
-            minSize,
-            areaLeft: areaRect.left,
-            areaWidth: areaRect.width,
-            labelWidth,
-            scrollLeft,
-          };
-        },
-
-        move(viewportX: number) {
-          const line = lineRef.current;
-          const label = labelRef.current;
-          if (!line || !label) return;
-
-          const {
-            headerLeftLocal,
-            minSize,
-            areaLeft,
-            areaWidth,
-            labelWidth,
-            scrollLeft,
-          } = stateRef.current;
-
-          const localX = viewportX - areaLeft + scrollLeft;
-          const clampedLocalX = Math.max(localX, headerLeftLocal + minSize);
-
-          line.style.left = `${clampedLocalX}px`;
-
-          const currentText = label.textContent || '';
-          const colonIndex = currentText.indexOf(':');
-          if (colonIndex !== -1) {
-            label.textContent = `${currentText.substring(0, colonIndex)}`;
-          }
-
-          const labelViewportX = clampedLocalX - scrollLeft;
-          const FLIP_MARGIN = 20;
-          if (labelViewportX + labelWidth + FLIP_MARGIN > areaWidth) {
-            label.style.left = `${clampedLocalX - labelWidth - 10}px`;
-          } else {
-            label.style.left = `${clampedLocalX + 6}px`;
-          }
-        },
-
-        hide() {
-          const line = lineRef.current;
-          const label = labelRef.current;
-          if (line) line.style.display = 'none';
-          if (label) label.style.display = 'none';
-        },
-      }),
-      [],
-    );
-
-    const hexToRgba = (hex: string, opacity: number) => {
-      const r = parseInt(hex.slice(1, 3), 16);
-      const g = parseInt(hex.slice(3, 5), 16);
-      const b = parseInt(hex.slice(5, 7), 16);
-      return `rgba(${r}, ${g}, ${b}, ${opacity})`;
-    };
-
-    return (
-      <>
-        <div
-          ref={lineRef}
-          aria-hidden="true"
-          style={{
-            display: 'none',
-            position: 'absolute',
-            top: 0,
-            height: '0px',
-            left: 0,
-            width: '2px',
-            zIndex: 30,
-            pointerEvents: 'none',
-            backgroundColor: accentColor,
-            boxShadow: `0 0 4px ${hexToRgba(accentColor, 0.5)}`,
-            willChange: 'left',
-          }}
-        />
-
-        <div
-          ref={labelRef}
-          aria-hidden="true"
-          style={{
-            display: 'none',
-            position: 'absolute',
-            top: '8px',
-            left: 0,
-            zIndex: 31,
-            pointerEvents: 'none',
-            backgroundColor: accentColor,
-            color: 'white',
-            fontSize: '11px',
-            fontWeight: 600,
-            lineHeight: 1,
-            padding: '4px 8px',
-            borderRadius: '5px',
-            whiteSpace: 'nowrap',
-            boxShadow: '0 2px 10px rgba(0,0,0,0.2)',
-            userSelect: 'none',
-            willChange: 'left',
-          }}
-        />
-      </>
-    );
-  },
-);
-
-ResizeOverlay.displayName = 'ResizeOverlay';
+ResizeOverlay.displayName = "ResizeOverlay";
 
 export default ResizeOverlay;

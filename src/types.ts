@@ -1,5 +1,8 @@
 import React, { ReactNode } from "react";
 
+/** Whether sorting/filtering/pagination is done by the table (`"client"`) or by your server (`"server"`). */
+export type DataMode = "client" | "server";
+
 /** `'asc'` | `'desc'` | `null` — the direction of a column sort. */
 export type SortDirection = "asc" | "desc" | null;
 
@@ -14,6 +17,12 @@ export interface ColumnType<T = unknown> {
   /** Fixed pixel width of this column. Defaults to `150px`; last column stretches to fill. */
   width?: number;
 
+  /** Horizontal alignment of cell content (and the header, unless `headerAlign` is set). Defaults to `"left"`. */
+  align?: "left" | "center" | "right";
+
+  /** Horizontal alignment of the header title. Defaults to `align`. */
+  headerAlign?: "left" | "center" | "right";
+
   /** Unique identifier for this column, used for ordering, pinning, hiding, and sorting. */
   key: string;
 
@@ -23,12 +32,13 @@ export interface ColumnType<T = unknown> {
   /** Custom render for the shimmer/loading skeleton state of this column. */
   shimmerRender?: () => ReactNode;
 
-  /** Whether this column shows sort controls. Defaults to `true`. */
+  /** Whether this column can be sorted (header click, Shift+click, context menu). Defaults to `true`. */
   sortable?: boolean;
 
   /**
-   * Client-side sort comparator. `true` uses default comparator;
-   * pass `(a, b) => number` for custom logic.
+   * Custom client-side comparator `(a, b) => number` receiving whole records.
+   * `true` (or omitting it) uses the built-in comparator, which handles numbers,
+   * dates, booleans and natural string order, with empty values last.
    */
   sorter?: boolean | ((a: T, b: T) => number);
 
@@ -44,16 +54,22 @@ export interface ColumnType<T = unknown> {
    */
   filterFn?: (filterValue: string, record: T, dataIndex: string) => boolean;
 
-  /** Whether this column is hidden by default on first render. */
+  /** Whether this column starts hidden. The user can show it from the column picker. */
   defaultHidden?: boolean;
 
-  /** Which side this column is pinned to by default: `'left'`, `'right'`, or `false`. */
+  /** Side this column starts pinned to. The user can change it from the header menu. */
   defaultPinned?: "left" | "right" | false;
 
-  /** Controlled hidden state of the column. For uncontrolled, use `defaultHidden`. */
+  /**
+   * Hidden state from your app. The user can still toggle it; whenever this
+   * value changes, it takes precedence again over the user's choice.
+   */
   hidden?: boolean;
 
-  /** Controlled pinned state: `'left'`, `'right'`, or `false`. For uncontrolled, use `defaultPinned`. */
+  /**
+   * Pinned state from your app. The user can still change it; whenever this
+   * value changes, it takes precedence again over the user's choice.
+   */
   pinned?: "left" | "right" | false;
 
   /** Additional CSS class name(s) applied to every cell in this column. */
@@ -74,7 +90,7 @@ export interface ColumnType<T = unknown> {
   /** Custom context menu items appended to every cell's right-click menu in this column. */
   columnCellContextMenuItems?: CellContextMenuItem<T>[];
 
-  /** When `true`, cells without a custom `render` become inline-editable on double-click. Requires the table-level `onEdit` callback. */
+  /** When `true`, cells without a custom `render` become editable (double-click, or "Edit" in the cell context menu). Requires the table-level `onEdit` callback. */
   editable?: boolean;
 
   /** Type of editor to use for editable cells. Defaults to `"text"`. */
@@ -182,11 +198,18 @@ export interface ExpandableConfig<T = unknown> {
   /** Called whenever the set of expanded rows changes. */
   onExpandedRowsChange?: (expandedKeys: React.Key[]) => void;
 
-  /** Controls whether the expand icon is shown for a specific row. */
+  /** Controls whether the expand icon is shown for a specific row. Defaults to showing it for every expandable row. */
   showExpandIcon?: (record: T) => boolean;
 
-  /** Determines whether a specific row is expandable. */
+  /** Determines whether a specific row is expandable. Defaults to every row. */
   rowExpandable?: (record: T) => boolean;
+
+  /** Custom expand toggle. Call `onExpand(record, event)` to toggle. */
+  expandIcon?: (props: {
+    expanded: boolean;
+    onExpand: (record: T, event: React.MouseEvent) => void;
+    record: T;
+  }) => ReactNode;
 }
 
 /** Configuration for row selection (checkboxes or radio buttons). */
@@ -227,13 +250,13 @@ export interface PaginationType {
   /** Current active page number (1-based). Defaults to `1`. */
   current?: number;
 
-  /** Number of rows displayed per page. Defaults to `10`. */
+  /** Number of rows displayed per page. Defaults to `15`. */
   pageSize?: number;
 
   /** Total number of rows across all pages. Required for server-side pagination. */
   total?: number;
 
-  /** Custom renderer for the "showing X–Y of Z" text in the pagination footer. */
+  /** Custom renderer for the range text in the pagination footer. Its output replaces the default "X–Y of Z" text entirely. */
   showTotal?: (total: number, range: [number, number]) => ReactNode;
 
   /** When `true`, hides the page-size dropdown selector in the pagination footer. */
@@ -292,9 +315,9 @@ export interface RowGroupingConfig<T = unknown> {
   groupBy: string;
   /** Whether groups are collapsed by default. Defaults to `false`. */
   defaultCollapsed?: boolean;
-  /** Controlled set of collapsed group keys. */
+  /** Controlled set of collapsed group keys (group keys are `String(value)` of the `groupBy` column). */
   collapsedGroups?: Set<string>;
-  /** Called when a group's collapse state changes. */
+  /** Called when a group is toggled, with its new collapsed state. Works in controlled and uncontrolled mode. */
   onGroupToggle?: (groupKey: string, collapsed: boolean) => void;
   /** Per-column aggregation functions shown in group header rows. Map of columnKey → aggregate function. */
   aggregations?: Record<string, AggregateFunction>;
@@ -447,7 +470,12 @@ export interface AIResponse {
   message: string;
 }
 
-/** AI provider configuration. */
+/**
+ * AI provider configuration for calling the provider directly from the browser.
+ *
+ * @deprecated The API key is shipped to every visitor's browser. Use
+ * `onAIQuery` and call the provider from your server instead.
+ */
 export interface BoltTableAIConfig {
   provider: "openai" | "anthropic" | "custom";
   apiKey: string;
