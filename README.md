@@ -123,6 +123,13 @@ The same tokens are available from CSS as `--bt-<kebab-name>` (e.g. `--bt-row-ho
 
 When a mode isn't set it is inferred as before (`onSortChange` ⇒ server sorting, etc.), with a development warning asking you to make it explicit.
 
+## Performance
+
+Scrolling only re-renders the rows that come into view — never the table around them — and rows that stay in view don't re-render at all. Tables with more than 30 visible columns also virtualize columns automatically (`enableColumnVirtualization={false}` opts out). Two habits keep large tables fast:
+
+- Keep `data` and `columns` referentially stable (state, `useMemo`, or module constants). A new `columns` array is cheap, but a new `data` array re-runs search, filtering and sorting.
+- Give rows a stable, unique `rowKey`.
+
 ## Localization
 
 ```tsx

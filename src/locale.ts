@@ -66,6 +66,8 @@ export interface BoltTableLocale {
   removeCondition: string;
   clearAll: string;
   applyFilters: string;
+  /** Applies a range filter from the header menu. */
+  applyFilter: string;
   close: string;
   operators: Record<
     "contains" | "eq" | "neq" | "gt" | "gte" | "lt" | "lte" | "startsWith" | "endsWith",
@@ -87,6 +89,14 @@ export interface BoltTableLocale {
   aiClear: string;
   aiRemove: string;
   aiAppliedSaved: (label: string) => string;
+  /** Shown when the AI returns operations without a message. */
+  aiApplied: string;
+  aiFailed: string;
+  aiNotConfigured: string;
+  aiInsightsFailed: string;
+  aiChartFailed: string;
+  /** Accessible name of the pagination landmark. */
+  pagination: string;
 }
 
 export const defaultLocale: BoltTableLocale = {
@@ -96,8 +106,8 @@ export const defaultLocale: BoltTableLocale = {
   columnSettings: "Column settings",
   columns: "Columns",
 
-  sortAscending: "Sort Ascending",
-  sortDescending: "Sort Descending",
+  sortAscending: "Sort A → Z",
+  sortDescending: "Sort Z → A",
   filterColumn: "Filter Column",
   filterPlaceholder: "Filter...",
   filteredBy: (summary) => `Filtered: ${summary}`,
@@ -156,6 +166,7 @@ export const defaultLocale: BoltTableLocale = {
   removeCondition: "Remove condition",
   clearAll: "Clear All",
   applyFilters: "Apply Filters",
+  applyFilter: "Apply",
   close: "Close",
   operators: {
     contains: "Contains",
@@ -184,4 +195,10 @@ export const defaultLocale: BoltTableLocale = {
   aiClear: "Clear",
   aiRemove: "Remove",
   aiAppliedSaved: (label) => `Applied saved filter: ${label}`,
+  aiApplied: "AI operations applied.",
+  aiFailed: "AI query failed",
+  aiNotConfigured: "AI mode requires the onAIQuery prop (or aiConfig).",
+  aiInsightsFailed: "Failed to generate insights",
+  aiChartFailed: "Chart generation failed",
+  pagination: "Pagination",
 };

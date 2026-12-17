@@ -95,7 +95,7 @@ export function Pagination({
 
   return (
     <nav
-      aria-label="Pagination"
+      aria-label={locale.pagination}
       className={classNames.pagination}
       style={{
         display: "grid",

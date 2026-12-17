@@ -99,7 +99,12 @@ export interface ColumnType<T = unknown> {
   /** Options for the `"select"` editor type. Array of `{ label, value }` or plain strings. */
   editorOptions?: Array<string | { label: string; value: unknown }>;
 
-  /** Lazy data loader for this column. When provided, cell values are loaded asynchronously. Receives the row record and should return the cell value. */
+  /**
+   * Lazy data loader for this column. When provided, cell values are loaded asynchronously.
+   * Receives the row record and should return the cell value. Each row object is loaded once
+   * (scrolling back doesn't refetch); pass a new row object to load it again. Failed loads retry
+   * the next time the row is rendered.
+   */
   lazyLoad?: (record: T) => Promise<unknown>;
 
   /** Nested child columns. When provided, this column acts as a header group and does not render data cells. Only leaf columns (without `children`) render cells. */
@@ -247,10 +252,13 @@ export interface RowSelectionConfig<T = unknown> {
 
 /** Configuration for the pagination footer. Pass `false` to disable pagination. */
 export interface PaginationType {
-  /** Current active page number (1-based). Defaults to `1`. */
+  /**
+   * Current page (1-based). Defaults to `1`. The user can still change page; whenever this value
+   * changes it takes precedence again (update it from `onPaginationChange` to fully control it).
+   */
   current?: number;
 
-  /** Number of rows displayed per page. Defaults to `15`. */
+  /** Rows per page. Defaults to `15`. Like `current`, the user's choice applies until this value changes. */
   pageSize?: number;
 
   /** Total number of rows across all pages. Required for server-side pagination. */
