@@ -1,6 +1,6 @@
 "use client";
 
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { measureElement as defaultMeasureElement } from "@tanstack/react-virtual";
 import React, { CSSProperties, useCallback, useMemo, useRef, useState } from "react";
 
 import { getAICellStyle, getAIRowStyle } from "./ai";
@@ -18,15 +18,21 @@ import {
 import { AIPanels, MasterDetailPanel } from "./components/Panels";
 import { Toolbar, type ColumnPickerEntry } from "./components/Toolbar";
 import DraggableHeader, { Z_HEADER, Z_HEADER_PINNED } from "./DraggableHeader";
-import { useEvent, useIsomorphicLayoutEffect, useLatest, useSystemDark, useUnmountCleanup } from "./hooks";
+import {
+  useEvent,
+  useIsomorphicLayoutEffect,
+  useLatest,
+  useArrayMemo,
+  useRowVirtualizer,
+  useStableValue,
+  useSystemDark,
+  useUnmountCleanup,
+} from "./hooks";
 import { type BoltTableIcons, CopyIcon, GripVerticalIcon, PencilIcon, PinIcon, PinOffIcon } from "./icons";
 import { defaultLocale, type BoltTableLocale } from "./locale";
 import ResizeOverlay, { type ResizeOverlayHandle } from "./ResizeOverlay";
 import { buildStylesheet } from "./stylesheet";
 import TableBody, {
-  TREE_EXPANDED,
-  TREE_HAS_CHILDREN,
-  TREE_LEVEL,
   isGroupHeader,
   isShimmerRow,
   type BodyEditing,
@@ -35,6 +41,7 @@ import TableBody, {
   type BodyRowDrag,
   type BodySelection,
   type BodyTree,
+  type TreeMeta,
 } from "./TableBody";
 import { themeToStyle, v, type BoltTableThemeOverrides } from "./theme";
 import type {
@@ -71,6 +78,7 @@ import {
   matchColumnFilter,
   matchOperator,
   sortRows,
+  valueToText,
   warnOnce,
   type SortEntry,
 } from "./utils";
@@ -240,7 +248,10 @@ export interface BoltTableProps<T extends object = DataRecord> {
   /** Called after a cell value is copied to the clipboard via the context menu. */
   readonly onCopy?: (text: string, columnKey: string, record: T, rowIndex: number) => void;
 
-  /** When true, pinned rows remain visible even after navigating to a page that doesn't contain them. */
+  /**
+   * Server-side pagination: keep showing pinned rows after navigating to a page whose `data` doesn't contain them.
+   * (With client-side pagination pinned rows are always visible.)
+   */
   readonly keepPinnedRowsAcrossPages?: boolean;
 
   /** Called when a user finishes editing an editable cell. */
@@ -249,7 +260,11 @@ export interface BoltTableProps<T extends object = DataRecord> {
   /** Called when a row is clicked. When provided, rows show a pointer cursor. */
   readonly onRowClick?: (record: T, index: number, event: React.MouseEvent) => void;
 
-  /** Enable horizontal virtualization for tables with many columns. */
+  /**
+   * Only render the cells of columns scrolled into view (headers always render).
+   * Defaults to on for tables with more than 30 visible columns, unless `enableDynamicRowHeight` is set
+   * (row heights would change as columns scroll in). Pass `false` to always render every column.
+   */
   readonly enableColumnVirtualization?: boolean;
 
   /** Enable content-based row heights. Cell text wraps instead of truncating. */
@@ -318,7 +333,7 @@ export interface BoltTableProps<T extends object = DataRecord> {
   /** Returns a chart for the "Chart" button. The button only appears when this is provided. */
   readonly onAIChart?: (data: T[], columns: ColumnType<T>[]) => Promise<React.ReactNode>;
 
-  /** Enable row drag-and-drop reordering. Requires `onRowReorder`. */
+  /** Enable row drag-and-drop reordering. Requires `onRowReorder`. Rows can't be dragged while the table is sorted. */
   readonly rowDragEnabled?: boolean;
 
   /**
@@ -438,12 +453,15 @@ const HEADER_ROW_HEIGHT = 36;
 const DEFAULT_PAGE_SIZE = 15;
 const MAX_AUTO_ROWS = 10;
 const INFINITE_SHIMMER_COUNT = 5;
-const COLUMN_OVERSCAN = 2;
+/** Visible column count above which column virtualization turns on by default. */
+const AUTO_COLUMN_VIRTUALIZATION = 30;
 const AUTOSCROLL_EDGE = 40;
 const AUTOSCROLL_SPEED = 14;
 const EMPTY_CLASSNAMES: ClassNamesTypes = {};
 const EMPTY_STYLES: StylesTypes = {};
 const EMPTY_ROWS: never[] = [];
+const indexItemKey = (index: number) => index;
+const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 
 const SYSTEM_COLUMNS: Record<string, ColumnType<DataRecord>> = {
   [DRAG_KEY]: { key: DRAG_KEY, title: "", width: 36, pinned: "left" },
@@ -478,8 +496,12 @@ function readRowKey(record: DataRecord, rowKey: BoltTableProps["rowKey"]): React
   return typeof raw === "number" || typeof raw === "string" ? raw : String(raw);
 }
 
+/**
+ * Indexes `data` by row key. Indices refer to positions in the `data` prop as passed
+ * (null entries included), so `onRowReorder` indices always match the caller's array.
+ */
 function buildKeyIndex(
-  data: DataRecord[],
+  data: readonly unknown[],
   rowKey: BoltTableProps["rowKey"],
   childrenKey: string | null,
 ): KeyIndex {
@@ -490,9 +512,17 @@ function buildKeyIndex(
     dataIndexOf: new Map(),
   };
   const add = (record: DataRecord, fallback: string, rawFallback: React.Key, dataIndex: number | null) => {
+    if (index.keyOf.has(record)) {
+      warnOnce("duplicate-record", "The same row object appears more than once in `data`; its rows share one key.");
+    }
     const raw = readRowKey(record, rowKey);
     let key = raw != null ? String(raw) : fallback;
-    if (index.recordOf.has(key)) key = `${key}__${dataIndex ?? fallback}`;
+    if (index.recordOf.has(key)) {
+      warnOnce("duplicate-key", `Duplicate row key "${key}". Row keys must be unique; check the \`rowKey\` prop.`);
+      let n = 1;
+      while (index.recordOf.has(`${key}__dup${n}`)) n++;
+      key = `${key}__dup${n}`;
+    }
     index.keyOf.set(record, key);
     index.rawOf.set(key, raw ?? rawFallback);
     index.recordOf.set(key, record);
@@ -507,8 +537,58 @@ function buildKeyIndex(
     }
     return key;
   };
-  data.forEach((record, i) => add(record, `__row_${i}`, i, i));
+  data.forEach((record, i) => {
+    if (record != null && typeof record === "object") add(record as DataRecord, `__row_${i}`, i, i);
+  });
   return index;
+}
+
+// ─── Row predicates (shared by flat and tree data) ────────────────────────────
+
+/** Global-search match: any of `fields` contains `needle` (already lowercased). */
+function searchPredicate(needle: string, fields: string[]) {
+  return (row: DataRecord) => {
+    for (const f of fields) {
+      const val = row[f];
+      if (val != null && String(val).toLowerCase().includes(needle)) return true;
+    }
+    return false;
+  };
+}
+
+/** Column filters AND the filter builder's rules, or null when nothing filters. A rule that throws keeps the row. */
+function filterPredicate<T extends DataRecord>(
+  columnFilters: Record<string, string>,
+  builder: { rules: FilterBuilderRule[]; logic: "and" | "or" } | null,
+  columnsByKey: ReadonlyMap<string, ColumnType<T>>,
+): ((row: DataRecord) => boolean) | null {
+  const keys = Object.keys(columnFilters);
+  const cols = keys.map((key) => columnsByKey.get(key));
+  const rules = builder?.rules.length
+    ? builder.rules.map((rule) => {
+        const col = columnsByKey.get(rule.column);
+        return { ...rule, field: col ? fieldOf(col) : rule.column };
+      })
+    : null;
+  if (keys.length === 0 && !rules) return null;
+  const check = (row: DataRecord) => (rule: NonNullable<typeof rules>[number]) => {
+    try {
+      return matchOperator(rule.operator, row[rule.field], rule.value);
+    } catch {
+      return true;
+    }
+  };
+  return (row) => {
+    for (let i = 0; i < keys.length; i++) {
+      try {
+        if (!matchColumnFilter(cols[i], keys[i], columnFilters[keys[i]], row as T)) return false;
+      } catch {
+        /* a throwing filterFn keeps the row */
+      }
+    }
+    if (!rules) return true;
+    return builder!.logic === "or" ? rules.some(check(row)) : rules.every(check(row));
+  };
 }
 
 // ─── Component ──────────────────────────────────────────────────────────────
@@ -532,8 +612,8 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   themeOverrides,
   locale: localeOverrides,
   className,
-  classNames = EMPTY_CLASSNAMES,
-  styles = EMPTY_STYLES,
+  classNames: classNamesProp = EMPTY_CLASSNAMES,
+  styles: stylesProp = EMPTY_STYLES,
   gripIcon,
   hideGripIcon,
   icons,
@@ -574,7 +654,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   keepPinnedRowsAcrossPages,
   onEdit,
   onRowClick,
-  enableColumnVirtualization = false,
+  enableColumnVirtualization,
   enableDynamicRowHeight = false,
   columnPersistence = false,
   showColumnSettings = true,
@@ -599,8 +679,15 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   onRowReorder,
   loadingCellsCount = 15,
 }: BoltTableProps<T>) {
+  // Inline `styles={{…}}` / `classNames={{…}}` objects are new on every parent render;
+  // keep the previous ones while their contents are unchanged so memoized rows stay put.
+  const styles = useStableValue(stylesProp);
+  const classNames = useStableValue(classNamesProp);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const gridRef = useRef<HTMLDivElement>(null);
+  /** True for elements of this table — not of a table nested inside one of its rows. */
+  const ownsElement = (el: Element | null | undefined) => !!el && el.closest('[role="grid"]') === gridRef.current;
   const resizeOverlayRef = useRef<ResizeOverlayHandle>(null);
   const dragCleanupRef = useUnmountCleanup();
 
@@ -619,9 +706,10 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   if (enableFilterBuilder && filterMode === "server")
     warnOnce("filterBuilderServer", "The filter builder only works with client-side filtering and is hidden in server filter mode.");
 
+  const stableLocaleOverrides = useStableValue(localeOverrides);
   const locale = useMemo<BoltTableLocale>(
-    () => (localeOverrides ? { ...defaultLocale, ...localeOverrides } : defaultLocale),
-    [localeOverrides],
+    () => (stableLocaleOverrides ? { ...defaultLocale, ...stableLocaleOverrides } : defaultLocale),
+    [stableLocaleOverrides],
   );
 
   // ── Theme ─────────────────────────────────────────────────────────────────
@@ -703,7 +791,10 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     [rawData],
   );
   const childrenKey = treeData ? (treeData.childrenKey ?? "children") : null;
-  const keyIndex = useMemo(() => buildKeyIndex(data, rowKey as BoltTableProps["rowKey"], childrenKey), [data, rowKey, childrenKey]);
+  const keyIndex = useMemo(
+    () => buildKeyIndex(Array.isArray(rawData) ? rawData : EMPTY_ROWS, rowKey as BoltTableProps["rowKey"], childrenKey),
+    [rawData, rowKey, childrenKey],
+  );
 
   const getRowKey = useCallback(
     (record: DataRecord, index: number): string => {
@@ -732,6 +823,11 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   // ── Sorting ───────────────────────────────────────────────────────────────
   const [sortState, setSortState] = useState<SortEntry[]>([]);
   const sortStateRef = useLatest(sortState);
+  const commitSort = (result: SortEntry[], columnKey: string, direction: SortDirection) => {
+    setSortState(result);
+    onSortChange?.(columnKey, direction);
+    if (multiSort) onMultiSortChange?.(result.map((s) => ({ columnKey: s.key, direction: s.direction })));
+  };
   const handleSort = useEvent((columnKey: string, direction?: SortDirection, additive?: boolean) => {
     const prev = sortStateRef.current;
     const existing = prev.find((s) => s.key === columnKey);
@@ -751,9 +847,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     } else {
       result = next ? [{ key: columnKey, direction: next }] : [];
     }
-    setSortState(result);
-    onSortChange?.(columnKey, next);
-    if (multiSort) onMultiSortChange?.(result.map((s) => ({ columnKey: s.key, direction: s.direction })));
+    commitSort(result, columnKey, next);
   });
 
   // ── Filters & search ──────────────────────────────────────────────────────
@@ -768,6 +862,28 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     onFilterChange?.(next);
   });
   const handleClearFilter = useEvent((columnKey: string) => handleColumnFilter(columnKey, ""));
+
+  // Sorts and filters on columns that were removed from `columns` have no header left to clear them: drop them.
+  const prevColumnKeysRef = useRef<ReadonlyMap<string, unknown>>(colState.byKey);
+  useIsomorphicLayoutEffect(() => {
+    const prev = prevColumnKeysRef.current;
+    prevColumnKeysRef.current = colState.byKey;
+    const removed = (key: string) => prev.has(key) && !colState.byKey.has(key);
+    const sorts = sortStateRef.current;
+    if (sorts.some((s) => removed(s.key))) {
+      const next = sorts.filter((s) => !removed(s.key));
+      setSortState(next);
+      for (const s of sorts) if (removed(s.key)) onSortChange?.(s.key, null);
+      if (multiSort) onMultiSortChange?.(next.map((s) => ({ columnKey: s.key, direction: s.direction })));
+    }
+    const filters = columnFiltersRef.current;
+    if (Object.keys(filters).some(removed)) {
+      const next = { ...filters };
+      for (const key of Object.keys(next)) if (removed(key)) delete next[key];
+      setColumnFilters(next);
+      onFilterChange?.(next);
+    }
+  }, [colState.byKey]);
 
   const [internalSearch, setInternalSearch] = useState("");
   const search = globalSearchValue ?? internalSearch;
@@ -785,13 +901,40 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   const [activeBuilder, setActiveBuilder] = useState<{ rules: FilterBuilderRule[]; logic: "and" | "or" } | null>(null);
 
   // ── Pagination state (declared early: filters reset it) ───────────────────
-  const [internalPage, setInternalPage] = useState(1);
-  const [internalPageSize, setInternalPageSize] = useState(DEFAULT_PAGE_SIZE);
   const pgObj = typeof pagination === "object" && pagination ? pagination : null;
+  // The user's page / page-size choice applies until the corresponding prop changes, so a static
+  // `pagination={{ current: 1, pageSize: 50 }}` still works, and a parent that updates the props stays in control.
+  const [pageChoice, setPageChoice] = useState<{ value: number; base: number | undefined } | null>(null);
+  const [sizeChoice, setSizeChoice] = useState<{ value: number; base: number | undefined } | null>(null);
+  const propPageRef = useLatest(pgObj?.current);
+  const propSizeRef = useLatest(pgObj?.pageSize);
+  const setInternalPage = (page: number) => setPageChoice({ value: page, base: propPageRef.current });
+  const setInternalPageSize = (size: number) => setSizeChoice({ value: size, base: propSizeRef.current });
 
   // ── AI ────────────────────────────────────────────────────────────────────
-  const pageChangeRef = useRef<(page: number) => void>(() => {});
   const [aiFilterVersion, setAiFilterVersion] = useState(0);
+  /** Page requested by the AI; applied after the filter reset that the same response may trigger. */
+  const aiPageRef = useRef<number | null>(null);
+  const [aiPageRequest, setAiPageRequest] = useState(0);
+  /** The sort the AI applied, so clearing the AI can undo it (unless the user sorted since). */
+  const aiSortRef = useRef<SortEntry | null>(null);
+  /** AI operations may name a column by key or dataIndex. */
+  const resolveColumnKey = (id: string) =>
+    colState.byKey.has(id) ? id : (colState.columns.find((c) => fieldOf(c) === id)?.key ?? id);
+  const applyAISort = useEvent((sort: { column: string; direction: "asc" | "desc" } | null) => {
+    if (sort) {
+      const key = resolveColumnKey(sort.column);
+      aiSortRef.current = { key, direction: sort.direction };
+      commitSort([{ key, direction: sort.direction }], key, sort.direction);
+      return;
+    }
+    const prev = aiSortRef.current;
+    aiSortRef.current = null;
+    const current = sortStateRef.current;
+    if (prev && current.length === 1 && current[0].key === prev.key && current[0].direction === prev.direction) {
+      commitSort([], prev.key, null);
+    }
+  });
   const ai = useAI<T>({
     enabled: aiMode,
     aiConfig,
@@ -805,77 +948,129 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     storageKey: columnPersistence ? `bt-ai-filters-${columnPersistence.storageKey}` : "bt-ai-filters",
     locale,
     actions: {
-      setHidden: colState.setHidden,
-      setWidth: colState.setWidth,
-      setOrder: colState.setOrder,
-      setPinned: colState.setPinned,
-      setPage: (p) => pageChangeRef.current(p),
+      setHidden: (key, hidden) => colState.setHidden(resolveColumnKey(key), hidden),
+      setWidth: (key, width) => colState.setWidth(resolveColumnKey(key), width),
+      setOrder: (order) => colState.setOrder(order.map(resolveColumnKey)),
+      setPinned: (key, pin) => colState.setPinned(resolveColumnKey(key), pin),
+      setPage: (p) => {
+        aiPageRef.current = p;
+        setAiPageRequest((n) => n + 1);
+      },
+      setSort: applyAISort,
       onRowsFiltered: () => setAiFilterVersion((n) => n + 1),
     },
   });
 
   // ── Data pipeline ─────────────────────────────────────────────────────────
+  // Each stage depends only on the column properties it reads, so re-rendering
+  // with a new (e.g. inline) `columns` array doesn't re-filter or re-sort the data.
+  const searchFields = useMemo(
+    () => colState.columns.filter((c) => !c.hidden).map(fieldOf).join("\u0000"),
+    [colState.columns],
+  );
+  // Typing stays responsive on large tables: the input updates first, filtering follows.
+  const deferredSearch = React.useDeferredValue(search);
+  // A row matching "lagos" also matches "lago": while the query only grows, re-check just the previous matches.
+  const lastSearchRef = useRef<{ data: T[]; fields: string; needle: string; result: T[] } | null>(null);
+  // (Tree data filters and sorts every level in `treeView` below instead.)
   const searched = useMemo(() => {
-    if (!search || !clientSearch) return data;
-    const needle = search.toLowerCase();
-    const fields = colState.columns.filter((c) => c.dataIndex).map((c) => c.dataIndex!);
-    return data.filter((row) =>
-      fields.some((f) => {
-        const val = row[f];
-        return val != null && String(val).toLowerCase().includes(needle);
-      }),
-    );
-  }, [data, search, clientSearch, colState.columns]);
-
-  const filtered = useMemo(() => {
-    if (filterMode !== "client") return searched;
-    let result = searched;
-    const keys = Object.keys(columnFilters);
-    if (keys.length > 0) {
-      result = result.filter((row) =>
-        keys.every((key) => {
-          try {
-            return matchColumnFilter(columnsByKey.get(key), key, columnFilters[key], row);
-          } catch {
-            return true;
-          }
-        }),
-      );
+    if (!deferredSearch || !clientSearch || childrenKey) {
+      lastSearchRef.current = null;
+      return data;
     }
-    if (activeBuilder && activeBuilder.rules.length > 0) {
-      const { rules, logic } = activeBuilder;
-      const check = (row: T) => (rule: FilterBuilderRule) => {
-        const col = columnsByKey.get(rule.column);
-        try {
-          return matchOperator(rule.operator, row[col ? fieldOf(col) : rule.column], rule.value);
-        } catch {
-          return true;
-        }
-      };
-      result = result.filter((row) => (logic === "or" ? rules.some(check(row)) : rules.every(check(row))));
-    }
+    const needle = deferredSearch.toLowerCase();
+    const last = lastSearchRef.current;
+    const source = last && last.data === data && last.fields === searchFields && needle.includes(last.needle) ? last.result : data;
+    const result = source.filter(searchPredicate(needle, searchFields ? searchFields.split("\u0000") : []));
+    lastSearchRef.current = { data, fields: searchFields, needle, result };
     return result;
-  }, [searched, filterMode, columnFilters, activeBuilder, columnsByKey]);
+  }, [data, deferredSearch, clientSearch, searchFields, childrenKey]);
 
-  const sorted = useMemo(() => {
-    if (sortMode !== "client" || sortState.length === 0) return filtered;
+  // What the filter and sort stages read from the columns (not the columns' identity).
+  const filterColumnDeps: unknown[] = [];
+  for (const key of Object.keys(columnFilters)) {
+    const col = columnsByKey.get(key);
+    filterColumnDeps.push(col?.dataIndex, col?.filterType, col?.filterFn);
+  }
+  for (const rule of activeBuilder?.rules ?? []) filterColumnDeps.push(columnsByKey.get(rule.column)?.dataIndex);
+  const sortColumnDeps: unknown[] = [];
+  for (const s of sortState) {
+    const col = columnsByKey.get(s.key);
+    sortColumnDeps.push(col?.dataIndex, col?.sorter);
+  }
+
+  const filtered = useArrayMemo(() => {
+    if (filterMode !== "client" || childrenKey) return searched;
+    const keep = filterPredicate(columnFilters, activeBuilder, columnsByKey);
+    return keep ? searched.filter(keep) : searched;
+  }, [searched, filterMode, childrenKey, columnFilters, activeBuilder, ...filterColumnDeps]);
+
+  const sortSafely = (rows: T[]): T[] => {
+    if (sortMode !== "client" || sortState.length === 0) return rows;
     try {
-      return sortRows(filtered, sortState, columnsByKey);
+      return sortRows(rows, sortState, columnsByKey);
     } catch (err) {
       warnOnce("sorter", `A column sorter threw: ${String(err)}`);
-      return filtered;
+      return rows;
     }
-  }, [filtered, sortMode, sortState, columnsByKey]);
+  };
+
+  // Tree data: search/filter/sort every level. A node shows when it matches or a descendant does
+  // (children of a matching node stay visible); paths to matches open while a filter is active.
+  const treeView = useArrayMemo(() => {
+    if (!childrenKey) return null;
+    const needle = clientSearch && deferredSearch ? deferredSearch.toLowerCase() : "";
+    const matchSearch = needle ? searchPredicate(needle, searchFields ? searchFields.split("\u0000") : []) : null;
+    const matchFilters = filterMode === "client" ? filterPredicate(columnFilters, activeBuilder, columnsByKey) : null;
+    const active = !!(matchSearch || matchFilters);
+    const sorting = sortMode === "client" && sortState.length > 0;
+    const childrenOf = new Map<object, T[]>();
+    const forced = new Set<object>();
+    if (!active && !sorting) return { roots: data, childrenOf, forced };
+    const visit = (rows: unknown, inherited: boolean): { kept: T[]; matched: boolean } => {
+      const kept: T[] = [];
+      let matched = false;
+      if (!Array.isArray(rows)) return { kept, matched };
+      for (const row of rows as T[]) {
+        if (row == null || typeof row !== "object") continue;
+        const own = active && !inherited && (!matchSearch || matchSearch(row)) && (!matchFilters || matchFilters(row));
+        const kids = row[childrenKey];
+        const sub = Array.isArray(kids) ? visit(kids, inherited || own) : null;
+        if (!active || inherited || own || sub?.matched) {
+          kept.push(row);
+          if (sub) childrenOf.set(row, sortSafely(sub.kept));
+          if (sub?.matched) forced.add(row);
+        }
+        if (own || sub?.matched) matched = true;
+      }
+      return { kept, matched };
+    };
+    return { roots: sortSafely(visit(data, false).kept), childrenOf, forced };
+  }, [
+    data,
+    childrenKey,
+    clientSearch,
+    deferredSearch,
+    searchFields,
+    filterMode,
+    columnFilters,
+    activeBuilder,
+    sortMode,
+    sortState,
+    ...filterColumnDeps,
+    ...sortColumnDeps,
+  ]);
+
+  const sorted = useArrayMemo(
+    () => (treeView ? treeView.roots : sortSafely(filtered)),
+    [filtered, treeView, sortMode, sortState, ...sortColumnDeps],
+  );
 
   const aiProcessed = useMemo(() => {
-    let result = sorted;
-    if (ai.filterKeys) {
-      const keys = ai.filterKeys;
-      result = result.filter((row, i) => keys.has(getRowKey(row, i)));
-    }
-    if (ai.sort) result = sortRows(result, [{ key: ai.sort.column, direction: ai.sort.direction }], new Map());
-    return result;
-  }, [sorted, ai.filterKeys, ai.sort, getRowKey]);
+    if (!ai.filterKeys) return sorted;
+    const keys = ai.filterKeys;
+    return sorted.filter((row, i) => keys.has(getRowKey(row, i)));
+  }, [sorted, ai.filterKeys, getRowKey]);
 
   // Row grouping. Collapsed = defaultCollapsed XOR user-toggled (uncontrolled) or the controlled set.
   const [toggledGroups, setToggledGroups] = useState<Set<string>>(() => new Set());
@@ -899,7 +1094,13 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     rowGrouping?.onGroupToggle?.(gk, nextCollapsed);
   });
 
-  const grouped = useMemo(() => {
+  const aggregations = useStableValue(rowGrouping?.aggregations);
+  const groupDeps: unknown[] = [aiProcessed, rowGrouping?.groupBy, aggregations, isGroupCollapsed];
+  if (rowGrouping?.groupBy) {
+    groupDeps.push(columnsByKey.get(rowGrouping.groupBy)?.dataIndex);
+    for (const key of Object.keys(aggregations ?? {})) groupDeps.push(columnsByKey.get(key)?.dataIndex);
+  }
+  const grouped = useArrayMemo(() => {
     if (!rowGrouping?.groupBy) return aiProcessed;
     const groupCol = columnsByKey.get(rowGrouping.groupBy);
     const field = groupCol ? fieldOf(groupCol) : rowGrouping.groupBy;
@@ -910,14 +1111,21 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
       if (bucket) bucket.push(row);
       else groups.set(gk, [row]);
     }
+    const aggregateFields = Object.entries(aggregations ?? {}).map(([colKey, fn]) => {
+      const col = columnsByKey.get(colKey);
+      return { colKey, fn, field: col ? fieldOf(col) : colKey };
+    });
     const result: T[] = [];
     groups.forEach((rows, gk) => {
       const collapsed = isGroupCollapsed(gk);
       const aggregates: Record<string, unknown> = {};
-      for (const [colKey, fn] of Object.entries(rowGrouping.aggregations ?? {})) {
-        const col = columnsByKey.get(colKey);
-        const f = col ? fieldOf(col) : colKey;
-        aggregates[colKey] = computeAggregate(rows.map((r) => r[f]), fn);
+      for (const { colKey, fn, field: f } of aggregateFields) {
+        try {
+          aggregates[colKey] = computeAggregate(rows.map((r) => r[f]), fn);
+        } catch (err) {
+          warnOnce(`aggregate-${colKey}`, `The "${colKey}" aggregation threw: ${String(err)}`);
+          aggregates[colKey] = undefined;
+        }
       }
       result.push({
         __bt_group_header__: true,
@@ -927,10 +1135,11 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
         __bt_group_aggregates__: aggregates,
         __bt_group_collapsed__: collapsed,
       } as unknown as T);
-      if (!collapsed) result.push(...rows);
+      // A loop, not push(...rows): spreading a large group overflows the call stack.
+      if (!collapsed) for (const row of rows) result.push(row);
     });
     return result;
-  }, [aiProcessed, rowGrouping?.groupBy, rowGrouping?.aggregations, columnsByKey, isGroupCollapsed]);
+  }, groupDeps);
 
   // Tree data. Expanded = defaultExpandAll XOR user-toggled (uncontrolled) or the controlled set.
   const [treeToggled, setTreeToggled] = useState<Set<string>>(
@@ -945,8 +1154,24 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
       treeControlled ? treeControlled.has(key) : !!treeData?.defaultExpandAll !== toggled.has(key),
     [treeControlled, treeData?.defaultExpandAll, treeToggled],
   );
+  // Nodes opened because a descendant matches the active filter; the user can still collapse them
+  // (remembered until the filter changes).
+  const treeFilterSignature = `${deferredSearch}\u0000${JSON.stringify(columnFilters)}\u0000${activeBuilder ? JSON.stringify(activeBuilder) : ""}`;
+  const [filterCollapsed, setFilterCollapsed] = useState<{ signature: string; keys: Set<string> }>(() => ({
+    signature: "",
+    keys: new Set(),
+  }));
+  const filterCollapsedNow = filterCollapsed.signature === treeFilterSignature ? filterCollapsed.keys : EMPTY_KEY_SET;
   const toggleTree = useEvent((key: string) => {
     if (!treeData) return;
+    const record = keyIndex.recordOf.get(key);
+    if (record && treeView?.forced.has(record)) {
+      const keys = new Set(filterCollapsedNow);
+      if (keys.has(key)) keys.delete(key);
+      else keys.add(key);
+      setFilterCollapsed({ signature: treeFilterSignature, keys });
+      return;
+    }
     const raw = rawKeyOf(key);
     if (treeControlled) {
       const current = treeData.expandedKeys ?? [];
@@ -969,34 +1194,31 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     }
   });
 
-  const treeRows = useMemo(() => {
-    if (!treeData || !childrenKey) return grouped;
+  // Tree data: flatten expanded nodes. Records stay the caller's own objects; their tree position lives in `treeMeta`.
+  const { treeRows, treeMeta } = useMemo(() => {
+    if (!treeData || !childrenKey) return { treeRows: grouped, treeMeta: undefined };
     const flat: T[] = [];
+    const meta = new Map<object, TreeMeta>();
     const walk = (rows: T[], level: number) => {
       for (const row of rows) {
-        if (row == null) continue;
+        if (row == null || typeof row !== "object") continue;
         if (isGroupHeader(row)) {
           flat.push(row);
           continue;
         }
         const key = getRowKey(row, flat.length);
-        const children = row[childrenKey] as T[] | undefined;
+        const children = (treeView?.childrenOf.get(row) ?? row[childrenKey]) as T[] | undefined;
         const hasChildren = Array.isArray(children) && children.length > 0;
-        const expanded = hasChildren && isTreeExpanded(key);
-        const annotated = {
-          ...row,
-          [TREE_LEVEL]: level,
-          [TREE_HAS_CHILDREN]: hasChildren,
-          [TREE_EXPANDED]: expanded,
-        } as T;
-        keyIndex.keyOf.set(annotated, key);
-        flat.push(annotated);
+        const expanded =
+          hasChildren && (treeView?.forced.has(row) ? !filterCollapsedNow.has(key) : isTreeExpanded(key));
+        meta.set(row, { level, hasChildren, expanded });
+        flat.push(row);
         if (expanded) walk(children!, level + 1);
       }
     };
     walk(grouped, 0);
-    return flat;
-  }, [grouped, treeData, childrenKey, getRowKey, isTreeExpanded, keyIndex]);
+    return { treeRows: flat, treeMeta: meta };
+  }, [grouped, !!treeData, childrenKey, getRowKey, isTreeExpanded, treeView, filterCollapsedNow]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Row pinning.
   const [internalRowPinning, setInternalRowPinning] = useState<RowPinningConfig>({ top: [], bottom: [] });
@@ -1052,13 +1274,19 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     pagination === false ? false : pgObj ? true : data.length > DEFAULT_PAGE_SIZE && !onEndReached;
   const paginationMode: DataMode =
     paginationModeProp ?? (pgObj?.total != null && pgObj.total > data.length ? "server" : "client");
-  const pageSize = Math.max(1, pgObj?.pageSize ?? internalPageSize);
+  const pageSize = Math.max(
+    1,
+    Number(sizeChoice && sizeChoice.base === pgObj?.pageSize ? sizeChoice.value : (pgObj?.pageSize ?? DEFAULT_PAGE_SIZE)) ||
+      DEFAULT_PAGE_SIZE,
+  );
   const rawTotal = paginationMode === "server" ? (pgObj?.total ?? data.length) : unpinnedRows.length;
   const lastKnownTotalRef = useRef(0);
   if (!isLoading || rawTotal > 0) lastKnownTotalRef.current = rawTotal;
   const total = isLoading && lastKnownTotalRef.current > 0 ? lastKnownTotalRef.current : rawTotal;
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
-  const requestedPage = pgEnabled ? Number(pgObj?.current ?? internalPage) || 1 : 1;
+  const requestedPage = pgEnabled
+    ? Number(pageChoice && pageChoice.base === pgObj?.current ? pageChoice.value : (pgObj?.current ?? 1)) || 1
+    : 1;
   const currentPage = paginationMode === "client" ? Math.min(Math.max(1, requestedPage), totalPages) : requestedPage;
   const currentPageRef = useLatest(currentPage);
 
@@ -1068,34 +1296,42 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     setInternalPage(page);
     onPaginationChange?.(page, pageSize);
   });
-  pageChangeRef.current = handlePageChange;
   const handlePageSizeChange = useEvent((size: number) => {
     setInternalPage(1);
     setInternalPageSize(size);
     onPaginationChange?.(1, size);
   });
 
-  useIsomorphicLayoutEffect(() => {
-    if (paginationMode === "client" && internalPage > totalPages) setInternalPage(totalPages);
-  }, [paginationMode, internalPage, totalPages]);
-
   // Any change to the visible row set returns to page 1 and the top of the list.
   const rowSetSignature = [
-    search,
+    deferredSearch,
     JSON.stringify(columnFilters),
     activeBuilder ? JSON.stringify(activeBuilder) : "",
     aiFilterVersion,
   ].join("\u0000");
   const prevRowSetSignature = useRef(rowSetSignature);
   useIsomorphicLayoutEffect(() => {
-    if (prevRowSetSignature.current === rowSetSignature) return;
+    const changed = prevRowSetSignature.current !== rowSetSignature;
+    // A page requested by the AI wins over the reset its own filter just caused.
+    const requested = aiPageRef.current;
     prevRowSetSignature.current = rowSetSignature;
-    scrollRef.current?.scrollTo({ top: 0 });
-    if (pgEnabled && currentPageRef.current !== 1) {
-      setInternalPage(1);
-      onPaginationChange?.(1, pageSize);
+    aiPageRef.current = null;
+    if (changed) scrollRef.current?.scrollTo({ top: 0 });
+    if (!pgEnabled) return;
+    let target: number;
+    if (changed || requested != null) {
+      target = requested == null ? 1 : Math.min(Math.max(1, Math.floor(requested)), totalPages);
+    } else if (paginationMode === "client" && requestedPage !== currentPage) {
+      // The page no longer exists (fewer rows than before): settle on the last one and tell the parent.
+      target = currentPage;
+    } else {
+      return;
     }
-  }, [rowSetSignature]);
+    if (requestedPage !== target) {
+      setInternalPage(target);
+      onPaginationChange?.(target, pageSize);
+    }
+  }, [rowSetSignature, aiPageRequest, requestedPage, currentPage, pgEnabled, paginationMode]);
 
   useIsomorphicLayoutEffect(() => {
     if (pgEnabled) scrollRef.current?.scrollTo({ top: 0 });
@@ -1133,15 +1369,17 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   }, [shimmerRows, showInfiniteShimmer, pageRows]);
 
   // ── Expansion ─────────────────────────────────────────────────────────────
-  const [internalExpanded, setInternalExpanded] = useState<Set<string>>(() => {
-    if (expandable?.defaultExpandAllRows) return new Set(keyIndex.dataIndexOf.keys());
-    return new Set((expandable?.defaultExpandedRowKeys ?? []).map(String));
-  });
-  const controlledExpanded = expandable?.expandedRowKeys;
-  const expandedSet = useMemo(
-    () => (controlledExpanded ? new Set(controlledExpanded.map(String)) : internalExpanded),
-    [controlledExpanded, internalExpanded],
+  // Uncontrolled: expanded = defaultExpandAllRows XOR user-toggled, so rows loaded later expand too.
+  const [expandAllByDefault] = useState(() => !!expandable?.defaultExpandAllRows);
+  const [expandToggled, setExpandToggled] = useState<Set<string>>(
+    () => new Set(expandAllByDefault ? [] : (expandable?.defaultExpandedRowKeys ?? []).map(String)),
   );
+  const controlledExpanded = expandable?.expandedRowKeys;
+  const expandedSet = useMemo<{ has(key: string): boolean }>(() => {
+    if (controlledExpanded) return new Set(controlledExpanded.map(String));
+    if (expandAllByDefault) return { has: (key: string) => !expandToggled.has(key) };
+    return expandToggled;
+  }, [controlledExpanded, expandAllByDefault, expandToggled]);
   const toggleExpand = useEvent((key: string) => {
     const exp = expandable;
     if (!exp) return;
@@ -1152,11 +1390,16 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
       );
       return;
     }
-    const next = new Set(internalExpanded);
+    const next = new Set(expandToggled);
     if (next.has(key)) next.delete(key);
     else next.add(key);
-    setInternalExpanded(next);
-    exp.onExpandedRowsChange?.(Array.from(next, rawKeyOf));
+    setExpandToggled(next);
+    if (exp.onExpandedRowsChange) {
+      const keys = expandAllByDefault
+        ? Array.from(keyIndex.dataIndexOf.keys()).filter((k) => !next.has(k))
+        : Array.from(next);
+      exp.onExpandedRowsChange(keys.map(rawKeyOf));
+    }
   });
 
   // ── Selection ─────────────────────────────────────────────────────────────
@@ -1191,8 +1434,10 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     },
   );
 
+  // Rows "select all" acts on. Only needed while the header checkbox exists (it calls getCheckboxProps for every row).
+  const showSelectAll = !!rowSelection && rowSelection.type !== "radio" && !rowSelection.hideSelectAll;
   const selectScope = useMemo(() => {
-    if (!rowSelection) return EMPTY_ROWS as { record: T; key: string }[];
+    if (!showSelectAll) return EMPTY_ROWS as { record: T; key: string }[];
     const source = treeData ? treeRows : aiProcessed;
     const scope: { record: T; key: string }[] = [];
     source.forEach((record, i) => {
@@ -1200,7 +1445,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
       scope.push({ record, key: getRowKey(record, i) });
     });
     return scope;
-  }, [rowSelection, treeData, treeRows, aiProcessed, isRowDisabled, getRowKey]);
+  }, [showSelectAll, !!treeData, treeRows, aiProcessed, isRowDisabled, getRowKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const scopeSelectedCount = useMemo(
     () => selectScope.reduce((n, s) => n + (selectedKeys.has(s.key) ? 1 : 0), 0),
     [selectScope, selectedKeys],
@@ -1242,6 +1487,9 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     return { leftPinned: left, rightPinned: right, orderedColumns: [...left, ...center, ...right] };
   }, [colState.columns, hasDrag, !!rowSelection, !!expandable]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const columnVirtualization =
+    enableColumnVirtualization ?? (!enableDynamicRowHeight && orderedColumns.length > AUTO_COLUMN_VIRTUALIZATION);
+
   const widthOf = (col: ColumnType<T>) => col.width ?? DEFAULT_COLUMN_WIDTH;
   const totalTableWidth = useMemo(() => orderedColumns.reduce((s, c) => s + widthOf(c), 0), [orderedColumns]);
   const gridTemplateColumns = useMemo(
@@ -1277,82 +1525,20 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   const headerDepth = colState.layout.depth;
   const HEADER_HEIGHT = headerDepth * HEADER_ROW_HEIGHT;
 
-  // ── Scroll area size + column virtualization ──────────────────────────────
+  // ── Scroll area size ──────────────────────────────────────────────────────
   const [scrollAreaWidth, setScrollAreaWidth] = useState(0);
-  const [colRange, setColRange] = useState<{ start: number; end: number } | null>(null);
   const orderedColumnsRef = useLatest(orderedColumns);
-
-  const updateColumnRange = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el || !enableColumnVirtualization) return;
-    const cols = orderedColumnsRef.current;
-    const leftW = cols.filter((c) => c.pinned === "left").reduce((s, c) => s + widthOf(c), 0);
-    const rightW = cols.filter((c) => c.pinned === "right").reduce((s, c) => s + widthOf(c), 0);
-    const viewStart = el.scrollLeft + leftW;
-    const viewEnd = el.scrollLeft + el.clientWidth - rightW;
-    let x = 0;
-    let start = -1;
-    let end = cols.length - 1;
-    for (let i = 0; i < cols.length; i++) {
-      const w = widthOf(cols[i]);
-      const colStart = x;
-      x += w;
-      if (cols[i].pinned) continue;
-      if (start === -1 && x > viewStart) start = i;
-      if (colStart >= viewEnd) {
-        end = i;
-        break;
-      }
-    }
-    if (start === -1) start = 0;
-    const next = { start: Math.max(0, start - COLUMN_OVERSCAN), end: Math.min(cols.length - 1, end + COLUMN_OVERSCAN) };
-    setColRange((prev) => (prev && prev.start === next.start && prev.end === next.end ? prev : next));
-  }, [enableColumnVirtualization, orderedColumnsRef]);
 
   useIsomorphicLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    let raf = 0;
-    const measure = () => {
-      raf = 0;
-      setScrollAreaWidth((prev) => (prev === el.clientWidth ? prev : el.clientWidth));
-      updateColumnRange();
-    };
+    const measure = () => setScrollAreaWidth((prev) => (prev === el.clientWidth ? prev : el.clientWidth));
     measure();
     if (typeof ResizeObserver === "undefined") return;
-    const ro = new ResizeObserver(() => {
-      if (!raf) raf = requestAnimationFrame(measure);
-    });
+    const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => {
-      ro.disconnect();
-      if (raf) cancelAnimationFrame(raf);
-    };
-  }, [updateColumnRange, layoutLoading]);
-
-  React.useEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !enableColumnVirtualization) return;
-    let raf = 0;
-    const onScroll = () => {
-      if (!raf)
-        raf = requestAnimationFrame(() => {
-          raf = 0;
-          updateColumnRange();
-        });
-    };
-    updateColumnRange();
-    el.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      el.removeEventListener("scroll", onScroll);
-      if (raf) cancelAnimationFrame(raf);
-    };
-  }, [enableColumnVirtualization, updateColumnRange, orderedColumns]);
-
-  const bodyColumns = useMemo(() => {
-    if (!enableColumnVirtualization || !colRange) return orderedColumns;
-    return orderedColumns.filter((c, i) => c.pinned || (i >= colRange.start && i <= colRange.end));
-  }, [enableColumnVirtualization, colRange, orderedColumns]);
+    return () => ro.disconnect();
+  }, [layoutLoading]);
 
   // ── Virtualizer ───────────────────────────────────────────────────────────
   const [pinnedHeights, setPinnedHeights] = useState({ top: 0, bottom: 0 });
@@ -1365,23 +1551,54 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   );
 
   const measureRows = enableDynamicRowHeight || !!expandable;
+  // Dynamic heights: rows not measured yet are estimated at the average measured (collapsed) row
+  // height rather than the minimum, so the scrollbar and jumps (e.g. to the end) land where they should.
+  const measuredRef = useRef({ sizes: new Map<React.Key, number>(), sum: 0 });
+  const expandedSetRef = useLatest(expandedSet);
+  const measureRowElement = useCallback<NonNullable<Parameters<typeof useRowVirtualizer>[0]["measureElement"]>>(
+    (element, entry, instance) => {
+      const size = defaultMeasureElement(element, entry, instance);
+      const key = instance.options.getItemKey(instance.indexFromElement(element));
+      const m = measuredRef.current;
+      const prev = m.sizes.get(key);
+      if (expandedSetRef.current.has(String(key))) {
+        if (prev !== undefined) {
+          m.sum -= prev;
+          m.sizes.delete(key);
+        }
+      } else if (prev !== size) {
+        m.sum += size - (prev ?? 0);
+        m.sizes.set(key, size);
+      }
+      return size;
+    },
+    [expandedSetRef],
+  );
   const estimateSize = useCallback(
     (index: number) => {
       const row = displayRows[index];
-      if (!row || !expandable || isShimmerRow(row) || isGroupHeader(row)) return rowHeight;
-      return expandedSet.has(getRowKey(row, index)) ? rowHeight + expandedRowHeight : rowHeight;
+      if (!row || isShimmerRow(row) || isGroupHeader(row)) return rowHeight;
+      const m = measuredRef.current;
+      const base = enableDynamicRowHeight && m.sizes.size > 0 ? Math.max(rowHeight, m.sum / m.sizes.size) : rowHeight;
+      if (!expandable) return base;
+      return expandedSet.has(getRowKey(row, index)) ? base + expandedRowHeight : base;
     },
-    [displayRows, expandable, expandedSet, getRowKey, rowHeight, expandedRowHeight],
+    [displayRows, expandable, expandedSet, getRowKey, rowHeight, expandedRowHeight, enableDynamicRowHeight],
   );
-  const getItemKey = useCallback(
+  // Measured sizes are cached per item key, so measured rows need their row key. With fixed
+  // heights the key is irrelevant: index keys keep the virtualizer from rebuilding its
+  // per-row measurement cache every time the row order changes (sort, filter, page).
+  const rowKeyItemKey = useCallback(
     (index: number) => {
       const row = displayRows[index];
       return row ? getRowKey(row, index) : `__missing_${index}`;
     },
     [displayRows, getRowKey],
   );
+  const getItemKey = measureRows ? rowKeyItemKey : indexItemKey;
   const getScrollElement = useCallback(() => scrollRef.current, []);
-  const rowVirtualizer = useVirtualizer({
+  // Scrolling never re-renders this component: only TableBody subscribes to the virtualizer.
+  const rowVirtualizer = useRowVirtualizer({
     count: displayRows.length,
     getScrollElement,
     estimateSize,
@@ -1389,6 +1606,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     getItemKey,
     paddingStart: pinnedTopHeight,
     paddingEnd: pinnedBottomHeight,
+    ...(enableDynamicRowHeight ? { measureElement: measureRowElement } : null),
   });
   const virtualizerRef = useLatest(rowVirtualizer);
 
@@ -1426,7 +1644,8 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     if (isLoading || data.length === lengthAtFireRef.current) return;
     const id = requestAnimationFrame(checkEndReached);
     return () => cancelAnimationFrame(id);
-  }, [data.length, isLoading, checkEndReached]);
+    // displayRows.length: filtering/searching can leave too few rows to scroll.
+  }, [data.length, displayRows.length, isLoading, checkEndReached]);
 
   React.useEffect(() => {
     const el = scrollRef.current;
@@ -1439,37 +1658,45 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   const cfRowRules = useMemo(() => (conditionalFormatting ?? []).filter((r) => r.applyToRow), [conditionalFormatting]);
   const cfCellRules = useMemo(() => (conditionalFormatting ?? []).filter((r) => !r.applyToRow), [conditionalFormatting]);
 
+  // A row rule with `columns` matches when any listed column's value satisfies it; without, it's called once per row.
+  const rowRuleMatches = useCallback(
+    (rule: ConditionalFormatRule<T>, record: DataRecord): boolean => {
+      try {
+        if (!rule.columns?.length) return rule.condition(undefined, record as T, "");
+        return rule.columns.some((key) => {
+          const col = columnsByKey.get(key);
+          return rule.condition(record[col ? fieldOf(col) : key], record as T, key);
+        });
+      } catch {
+        return false;
+      }
+    },
+    [columnsByKey],
+  );
+
   const combinedRowClassName = useMemo(() => {
-    if (!rowClassName && cfRowRules.length === 0) return undefined;
+    if (!rowClassName && !cfRowRules.some((r) => r.className)) return undefined;
     return (record: DataRecord, index: number) => {
       const classes: string[] = [];
       if (rowClassName) classes.push(rowClassName(record as T, index));
       for (const rule of cfRowRules) {
-        try {
-          if (rule.className && rule.condition(undefined, record as T, "")) classes.push(rule.className);
-        } catch {
-          /* skip bad rule */
-        }
+        if (rule.className && rowRuleMatches(rule, record)) classes.push(rule.className);
       }
       return classes.filter(Boolean).join(" ");
     };
-  }, [rowClassName, cfRowRules]);
+  }, [rowClassName, cfRowRules, rowRuleMatches]);
 
   const combinedRowStyle = useMemo(() => {
-    if (!rowStyle && cfRowRules.length === 0 && ai.styleOps.length === 0) return undefined;
+    if (!rowStyle && !cfRowRules.some((r) => r.style) && ai.styleOps.length === 0) return undefined;
     return (record: DataRecord, index: number): CSSProperties | undefined => {
       let merged: CSSProperties | undefined = rowStyle ? rowStyle(record as T, index) : undefined;
       for (const rule of cfRowRules) {
-        try {
-          if (rule.style && rule.condition(undefined, record as T, "")) merged = { ...merged, ...rule.style };
-        } catch {
-          /* skip bad rule */
-        }
+        if (rule.style && rowRuleMatches(rule, record)) merged = { ...merged, ...rule.style };
       }
       const aiStyle = ai.styleOps.length ? getAIRowStyle(record, ai.styleOps) : undefined;
       return aiStyle ? { ...merged, ...aiStyle } : merged;
     };
-  }, [rowStyle, cfRowRules, ai.styleOps]);
+  }, [rowStyle, cfRowRules, ai.styleOps, rowRuleMatches]);
 
   const cellStyle = useMemo(() => {
     if (cfCellRules.length === 0 && ai.cellStyleOps.length === 0) return undefined;
@@ -1664,6 +1891,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
       let nextTarget: string | null = null;
       let nextEl: HTMLElement | null = null;
       scrollEl.querySelectorAll<HTMLElement>("[data-bt-header][data-column-key]:not([data-bt-pinned])").forEach((h) => {
+        if (!ownsElement(h)) return;
         const key = h.dataset.columnKey!;
         if (key === columnKey || isSystemKey(key)) return;
         if ((colState.layout.parentOf.get(key) ?? null) !== parent) return;
@@ -1714,12 +1942,13 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     if (!scrollEl || !col || col.pinned || isSystemKey(columnKey)) return;
     dragCleanupRef.current?.();
     const startX = e.clientX;
-    const startWidth = widthOf(col);
     let currentX = startX;
     const handle = e.currentTarget as HTMLElement;
     handle.setAttribute("data-active", "");
 
     const headerEl = handle.closest<HTMLElement>("[data-bt-header]");
+    // The last column stretches to fill the table, so start from its rendered width, not its configured one.
+    const startWidth = headerEl ? Math.round(headerEl.getBoundingClientRect().width) || widthOf(col) : widthOf(col);
     if (headerEl) {
       const areaRect = scrollEl.getBoundingClientRect();
       const headerRect = headerEl.getBoundingClientRect();
@@ -1751,8 +1980,9 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     };
     const onUp = () => {
       cleanup();
+      if (currentX === startX) return;
       const width = Math.max(MIN_COLUMN_WIDTH, startWidth + (currentX - startX));
-      if (width !== startWidth) colState.setWidth(columnKey, width);
+      if (width !== widthOf(col)) colState.setWidth(columnKey, width);
     };
     document.addEventListener("pointermove", onMove);
     document.addEventListener("pointerup", onUp);
@@ -1765,9 +1995,12 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     if (!scrollEl) return;
     const sel = cssEscape(columnKey);
     let needed = 0;
-    const title = scrollEl.querySelector<HTMLElement>(`[data-bt-header][data-column-key="${sel}"] [data-bt-header-title]`);
+    const title = Array.from(
+      scrollEl.querySelectorAll<HTMLElement>(`[data-bt-header][data-column-key="${sel}"] [data-bt-header-title]`),
+    ).find(ownsElement);
     if (title) needed = title.scrollWidth + 48; // padding + sort/filter indicators + resize handle
     scrollEl.querySelectorAll<HTMLElement>(`[data-bt-cell][data-column-key="${sel}"]`).forEach((cell) => {
+      if (!ownsElement(cell)) return;
       const content = cell.querySelector<HTMLElement>("[data-bt-cell-content]");
       if (!content) return;
       const offset = content.getBoundingClientRect().left - cell.getBoundingClientRect().left;
@@ -1777,15 +2010,18 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   });
 
   // ── Row drag & drop ───────────────────────────────────────────────────────
+  // While sorted, rows can't be dragged: the sort decides their order, so a drop would silently
+  // reorder `data` without moving anything on screen. (The column stays so the layout doesn't jump.)
+  const isSorted = sortState.length > 0;
   const rowDragConfig = useMemo<BodyRowDrag | undefined>(
     () =>
-      hasDrag
+      hasDrag && !isSorted
         ? {
             isDraggable: (record) => keyIndex.dataIndexOf.has(getRowKey(record, -1)),
             onStart: (index, e) => handleRowDragStart(index, e),
           }
         : undefined,
-    [hasDrag, keyIndex, getRowKey], // eslint-disable-line react-hooks/exhaustive-deps
+    [hasDrag, isSorted, keyIndex, getRowKey], // eslint-disable-line react-hooks/exhaustive-deps
   );
   const displayRowsRef = useLatest(displayRows);
 
@@ -1828,7 +2064,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
         ghost.style.left = `${ev.clientX + 12}px`;
         ghost.style.top = `${ev.clientY - 14}px`;
       }
-      const body = scrollEl.querySelector<HTMLElement>("[data-bt-body]");
+      const body = gridRef.current?.querySelector<HTMLElement>(":scope > [data-bt-body]");
       if (!body) return;
       const virtualizer = virtualizerRef.current;
       const offset = ev.clientY - body.getBoundingClientRect().top;
@@ -1840,7 +2076,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
         const targetIdx = targetRecord ? keyIndex.dataIndexOf.get(getRowKey(targetRecord, item.index)) : undefined;
         if (targetIdx != null) {
           nextTarget = targetIdx;
-          nextIndicator = body.querySelector<HTMLElement>(`[data-bt-row][data-index="${item.index}"]`);
+          nextIndicator = body.querySelector<HTMLElement>(`:scope > [data-bt-row][data-index="${item.index}"]`);
           nextIndicator?.setAttribute("data-drop", item.index > index ? "after" : "before");
         }
       }
@@ -1874,7 +2110,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   const findRow = (target: EventTarget | null) => {
     const cell = (target as HTMLElement | null)?.closest?.<HTMLElement>("[data-bt-cell]");
     const row = cell?.closest<HTMLElement>("[data-bt-row]");
-    if (!cell || !row || row.hasAttribute("data-bt-static")) return null;
+    if (!cell || !row || row.hasAttribute("data-bt-static") || !ownsElement(cell)) return null;
     const section = row.dataset.btSection as "body" | "top" | "bottom";
     const index = Number(row.dataset.index);
     const source = section === "top" ? pinnedTopRows : section === "bottom" ? pinnedBottomRows : displayRows;
@@ -1885,9 +2121,13 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
 
   // Track the detail row by key so the panel always shows the latest version of the record (e.g. after an edit).
   const [masterDetailSel, setMasterDetailSel] = useState<{ key: string; record: T } | null>(null);
+  // The panel closes when its row leaves `data` (but survives a reload while `isLoading`).
   const masterDetailRecord = masterDetailSel
-    ? ((keyIndex.recordOf.get(masterDetailSel.key) as T | undefined) ?? masterDetailSel.record)
+    ? ((keyIndex.recordOf.get(masterDetailSel.key) as T | undefined) ?? (isLoading ? masterDetailSel.record : null))
     : null;
+  useIsomorphicLayoutEffect(() => {
+    if (masterDetailSel && !masterDetailRecord) setMasterDetailSel(null);
+  }, [masterDetailSel, masterDetailRecord]);
   const setMasterDetailRecord = (record: T | null, key?: string) =>
     setMasterDetailSel(record ? { key: key ?? getRowKey(record, -1), record } : null);
   const handleBodyClick = (e: React.MouseEvent) => {
@@ -1942,16 +2182,24 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
   React.useEffect(() => cancelLongPress, []);
 
   // ── Layout ────────────────────────────────────────────────────────────────
-  const virtualTotalSize = rowVirtualizer.getTotalSize();
+  // TableBody reports size changes (scrolling/measuring don't re-render this component); read the live value here.
+  const autoSizeCap = MAX_AUTO_ROWS * rowHeight;
+  const [, setReportedSize] = useState(0);
+  const virtualTotalSize = Math.min(rowVirtualizer.getTotalSize(), autoSizeCap);
   const isEmpty =
     displayRows.length === 0 && pinnedTopRows.length === 0 && pinnedBottomRows.length === 0 && !showShimmer;
   const clampedAutoHeight = isEmpty
     ? 4 * rowHeight + HEADER_HEIGHT
-    : Math.min(virtualTotalSize + HEADER_HEIGHT, MAX_AUTO_ROWS * rowHeight + HEADER_HEIGHT);
+    : virtualTotalSize + HEADER_HEIGHT;
   const useContentHeight = parentAvailableHeight <= 0;
 
   const aiOnly = !!(aiMode && hideGlobalSearch && !showColumnSettings && !toolbarContent && !toolbarRight && !builderAvailable);
   const showToolbar = !hideGlobalSearch || showColumnSettings || aiMode || !!toolbarContent || !!toolbarRight || builderAvailable;
+
+  const filteredRowCount = useMemo(
+    () => (showStatusBar ? treeRows.reduce((n, r) => (isGroupHeader(r) ? n : n + 1), 0) : 0),
+    [showStatusBar, treeRows],
+  );
 
   const pickerEntries = useMemo<ColumnPickerEntry[]>(
     () =>
@@ -1959,15 +2207,17 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
         key: c.key,
         label: columnLabel(c),
         hidden: !!c.hidden,
-        locked: !!c.pinned,
+        // Pinned columns can't be hidden, but a hidden one must still be showable.
+        locked: !!c.pinned && !c.hidden,
       })),
     [colState.columns],
   );
   const hideColumn = useCallback((key: string) => colState.setHidden(key, true), [colState.setHidden]);
 
+  // Every column (hidden ones too), so a rule keeps showing its column after that column is hidden.
   const builderColumns = useMemo(
-    () => orderedColumns.filter((c) => !isSystemKey(c.key)).map((c) => ({ key: c.key, label: columnLabel(c) })),
-    [orderedColumns],
+    () => colState.columns.map((c) => ({ key: c.key, label: columnLabel(c) })),
+    [colState.columns],
   );
 
   // Column-group header segments: contiguous runs of a group's visible leaves within one pin section.
@@ -2068,7 +2318,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
           ...styles.pinnedHeader,
         }}
       >
-        {col.key === SELECT_KEY && rowSelection && rowSelection.type !== "radio" && !rowSelection.hideSelectAll && !showShimmer && (
+        {col.key === SELECT_KEY && showSelectAll && !showShimmer && (
           <input
             data-bt-check=""
             type="checkbox"
@@ -2090,7 +2340,116 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
     );
   };
 
+  const renderLeafHeader = (column: ColumnType<T>, visualIndex: number) => {
+    if (isSystemKey(column.key)) return renderSystemHeader(column, visualIndex);
+    const place = leafHeaderPlacement(column.key);
+    if (layoutLoading) {
+      return (
+        <div
+          key={column.key}
+          role="columnheader"
+          aria-colindex={visualIndex + 1}
+          data-bt-header=""
+          style={{
+            ...headerBase(column.pinned || false, columnOffsets.get(column.key)),
+            top: place.top,
+            gridColumn: visualIndex + 1,
+            gridRow: place.gridRow,
+            height: place.height,
+            ...styles.header,
+          }}
+        />
+      );
+    }
+    return (
+      <DraggableHeader
+        key={column.key}
+        column={column as ColumnType<DataRecord>}
+        visualIndex={visualIndex}
+        onResizeStart={handleResizeStart}
+        onColumnDragStart={handleColumnDragStart}
+        styles={styles}
+        classNames={classNames}
+        gripIcon={gripIcon}
+        hideGripIcon={hideGripIcon}
+        icons={icons}
+        locale={locale}
+        stickyOffset={columnOffsets.get(column.key)}
+        pinEdge={column.key === pinEdges.left ? "left" : column.key === pinEdges.right ? "right" : undefined}
+        onTogglePin={colState.setPinned}
+        onToggleHide={hideColumn}
+        isLastColumn={visualIndex === orderedColumns.length - 1}
+        sortDirection={sortState.find((s) => s.key === column.key)?.direction ?? null}
+        sortPriority={
+          multiSort && sortState.length > 1
+            ? sortState.findIndex((s) => s.key === column.key) + 1 || undefined
+            : undefined
+        }
+        onSort={handleSort}
+        filterValue={columnFilters[column.key] ?? ""}
+        onFilter={handleColumnFilter}
+        onClearFilter={handleClearFilter}
+        customContextMenuItems={headerMenuItems.get(column.key)}
+        disabledFilters={disabledFilters}
+        headerGridRow={place.gridRow}
+        headerHeight={place.height}
+        stickyTop={place.top}
+        onAutoFitColumn={handleAutoFit}
+      />
+    );
+  };
+
+  const headerRows: React.ReactNode[][] = Array.from({ length: headerDepth }, () => []);
+  for (const g of groupHeaderCells) {
+    headerRows[g.level]?.push(
+      <div
+        key={g.key}
+        role="columnheader"
+        aria-colindex={g.start + 1}
+        aria-colspan={g.end - g.start + 1}
+        data-bt-header=""
+        data-bt-group-header=""
+        data-bt-pinned={g.pinned || undefined}
+        data-bt-sep={!g.isLast ? "" : undefined}
+        className={[g.className, classNames.header].filter(Boolean).join(" ") || undefined}
+        style={{
+          ...headerBase(g.pinned, g.pinned === "left"
+            ? columnOffsets.get(orderedColumns[g.start].key)
+            : g.pinned === "right"
+              ? columnOffsets.get(orderedColumns[g.end].key)
+              : undefined),
+          top: g.level * HEADER_ROW_HEIGHT,
+          gridColumn: `${g.start + 1} / ${g.end + 2}`,
+          gridRow: g.level + 1,
+          height: HEADER_ROW_HEIGHT,
+          padding: "0 8px",
+          ...g.style,
+          ...styles.header,
+        }}
+      >
+        <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{g.title}</span>
+      </div>
+    );
+  }
+  orderedColumns.forEach((column, visualIndex) => {
+    const level = isSystemKey(column.key) ? 0 : (colState.layout.leafLevel.get(column.key) ?? 0);
+    headerRows[Math.min(level, headerDepth - 1)].push(renderLeafHeader(column, visualIndex));
+  });
+
   const cellMenuColumn = cellMenu ? columnsByKey.get(cellMenu.columnKey) : undefined;
+
+  // aria-rowindex/rowcount describe the whole table: header rows, pinned rows and every page.
+  const pageOffset = pgEnabled ? (currentPage - 1) * pageSize : 0;
+  const bodyRowTotal = paginationMode === "server" && pgEnabled ? total : unpinnedRows.length;
+  const rowIndexOffsets = useMemo(
+    () => ({
+      top: headerDepth,
+      body: headerDepth + pinnedTopRows.length + pageOffset,
+      bottom: headerDepth + pinnedTopRows.length + bodyRowTotal,
+    }),
+    [headerDepth, pinnedTopRows.length, pageOffset, bodyRowTotal],
+  );
+  const ariaRowCount = isLoading || showShimmer ? -1 : headerDepth + pinnedTopRows.length + bodyRowTotal + pinnedBottomRows.length;
 
   return (
     <PortalScopeContext.Provider value={portalScope}>
@@ -2113,7 +2472,8 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
           ...styles.wrapper,
         }}
       >
-        <style>{stylesheet}</style>
+        {/* Not a text child: React 18's server renderer would HTML-escape the selectors' quotes. The CSS holds only static tokens and the useId value. */}
+        <style dangerouslySetInnerHTML={{ __html: stylesheet }} />
 
         {showToolbar && (
           <Toolbar
@@ -2197,16 +2557,20 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
           >
             <ResizeOverlay ref={resizeOverlayRef} />
             <div
+              ref={gridRef}
               role="grid"
-              aria-rowcount={treeRows.length + headerDepth}
+              aria-rowcount={ariaRowCount}
               aria-colcount={orderedColumns.length}
               aria-multiselectable={rowSelection && rowSelection.type !== "radio" ? true : undefined}
               aria-busy={isLoading || undefined}
-              data-bt-clickable={onRowClick || masterDetail ? "" : undefined}
               style={{
+                // Rows share the header's column template and the viewport width through
+                // variables, so resizing a column or the table doesn't re-render any row.
+                ["--bt-cols" as string]: gridTemplateColumns,
+                ...(scrollAreaWidth > 0 ? { ["--bt-viewport-width" as string]: `${scrollAreaWidth}px` } : null),
                 display: "grid",
                 gridTemplateColumns,
-                gridTemplateRows: `repeat(${headerDepth}, ${HEADER_ROW_HEIGHT}px) ${isEmpty ? "1fr" : `${virtualTotalSize}px`}`,
+                gridTemplateRows: `repeat(${headerDepth}, ${HEADER_ROW_HEIGHT}px) ${isEmpty ? "1fr" : "auto"}`,
                 minWidth: totalTableWidth,
                 width: "100%",
                 position: "relative",
@@ -2240,92 +2604,12 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
               onTouchEnd={cancelLongPress}
               onTouchCancel={cancelLongPress}
             >
-              {groupHeaderCells.map((g) => (
-                <div
-                  key={g.key}
-                  role="columnheader"
-                  aria-colindex={g.start + 1}
-                  aria-colspan={g.end - g.start + 1}
-                  data-bt-header=""
-                  data-bt-group-header=""
-                  data-bt-pinned={g.pinned || undefined}
-                  data-bt-sep={!g.isLast ? "" : undefined}
-                  className={[g.className, classNames.header].filter(Boolean).join(" ") || undefined}
-                  style={{
-                    ...headerBase(g.pinned, g.pinned === "left"
-                      ? columnOffsets.get(orderedColumns[g.start].key)
-                      : g.pinned === "right"
-                        ? columnOffsets.get(orderedColumns[g.end].key)
-                        : undefined),
-                    top: g.level * HEADER_ROW_HEIGHT,
-                    gridColumn: `${g.start + 1} / ${g.end + 2}`,
-                    gridRow: g.level + 1,
-                    height: HEADER_ROW_HEIGHT,
-                    padding: "0 8px",
-                    ...g.style,
-                    ...styles.header,
-                  }}
-                >
-                  <span style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>{g.title}</span>
+              {/* One role="row" per header level; `display: contents` keeps every cell a direct grid item. */}
+              {headerRows.map((cells, level) => (
+                <div key={level} role="row" aria-rowindex={level + 1} style={{ display: "contents" }}>
+                  {cells}
                 </div>
               ))}
-
-              {orderedColumns.map((column, visualIndex) => {
-                if (isSystemKey(column.key)) return renderSystemHeader(column, visualIndex);
-                const place = leafHeaderPlacement(column.key);
-                if (layoutLoading) {
-                  return (
-                    <div
-                      key={column.key}
-                      data-bt-header=""
-                      style={{
-                        ...headerBase(column.pinned || false, columnOffsets.get(column.key)),
-                        top: place.top,
-                        gridColumn: visualIndex + 1,
-                        gridRow: place.gridRow,
-                        height: place.height,
-                        ...styles.header,
-                      }}
-                    />
-                  );
-                }
-                return (
-                  <DraggableHeader
-                    key={column.key}
-                    column={column as ColumnType<DataRecord>}
-                    visualIndex={visualIndex}
-                    onResizeStart={handleResizeStart}
-                    onColumnDragStart={handleColumnDragStart}
-                    styles={styles}
-                    classNames={classNames}
-                    gripIcon={gripIcon}
-                    hideGripIcon={hideGripIcon}
-                    icons={icons}
-                    locale={locale}
-                    stickyOffset={columnOffsets.get(column.key)}
-                    pinEdge={column.key === pinEdges.left ? "left" : column.key === pinEdges.right ? "right" : undefined}
-                    onTogglePin={colState.setPinned}
-                    onToggleHide={hideColumn}
-                    isLastColumn={visualIndex === orderedColumns.length - 1}
-                    sortDirection={sortState.find((s) => s.key === column.key)?.direction ?? null}
-                    sortPriority={
-                      multiSort && sortState.length > 1
-                        ? sortState.findIndex((s) => s.key === column.key) + 1 || undefined
-                        : undefined
-                    }
-                    onSort={handleSort}
-                    filterValue={columnFilters[column.key] ?? ""}
-                    onFilter={handleColumnFilter}
-                    onClearFilter={handleClearFilter}
-                    customContextMenuItems={headerMenuItems.get(column.key)}
-                    disabledFilters={disabledFilters}
-                    headerGridRow={place.gridRow}
-                    headerHeight={place.height}
-                    stickyTop={place.top}
-                    onAutoFitColumn={handleAutoFit}
-                  />
-                );
-              })}
 
               {isEmpty ? (
                 <div style={{ gridColumn: "1 / -1", gridRow: headerDepth + 1, position: "relative", minHeight: 0 }}>
@@ -2353,12 +2637,13 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
               ) : (
                 <TableBody
                   data={displayRows as DataRecord[]}
-                  orderedColumns={bodyColumns as ColumnType<DataRecord>[]}
+                  orderedColumns={orderedColumns as ColumnType<DataRecord>[]}
+                  enableColumnVirtualization={columnVirtualization}
+                  onTotalSizeChange={setReportedSize}
+                  totalSizeCap={autoSizeCap}
                   columnGridIndexMap={columnGridIndexMap}
                   columnOffsets={columnOffsets}
                   pinEdges={pinEdges}
-                  gridTemplateColumns={gridTemplateColumns}
-                  scrollAreaWidth={scrollAreaWidth}
                   rowVirtualizer={rowVirtualizer}
                   measureRows={measureRows}
                   bodyGridRow={headerDepth + 1}
@@ -2369,6 +2654,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
                   getRowKey={getRowKey}
                   selectedKeys={selectedKeys}
                   expandedKeys={expandedSet}
+                  treeMeta={treeMeta}
                   pinnedTopData={pinnedTopRows as DataRecord[]}
                   pinnedBottomData={pinnedBottomRows as DataRecord[]}
                   onPinnedHeightChange={onPinnedHeightChange}
@@ -2387,7 +2673,9 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
                   icons={icons}
                   locale={locale}
                   enableRowAnimation={enableRowAnimation}
+                  clickable={!!(onRowClick || masterDetail)}
                   headerRowCount={headerDepth}
+                  rowIndexOffsets={rowIndexOffsets}
                 />
               )}
             </div>
@@ -2431,7 +2719,7 @@ function BoltTableImpl<T extends DataRecord = DataRecord>({
             styles={styles}
             info={{
               totalRows: data.length,
-              filteredRows: treeRows.filter((r) => !isGroupHeader(r)).length,
+              filteredRows: filteredRowCount,
               selectedRows: selectedKeys.size,
               currentPage,
               pageSize,
@@ -2615,8 +2903,7 @@ function CellMenu<T extends DataRecord>({
         icon={icons?.copy ?? <CopyIcon style={icon14} />}
         onClick={async () => {
           const value = record[fieldOf(column)];
-          const text =
-            typeof column.copy === "function" ? column.copy(value, record, rowIndex) : String(value ?? "");
+          const text = typeof column.copy === "function" ? column.copy(value, record, rowIndex) : valueToText(value);
           onClose();
           if (await copyText(text)) onCopy?.(text, column.key, record, rowIndex);
         }}

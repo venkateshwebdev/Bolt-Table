@@ -56,7 +56,7 @@ export function AIPanels({
             background: `linear-gradient(90deg, ${tint(3)}, transparent)`,
           }}
         >
-          <CloseButton label={locale.close} onClick={() => ai.setInsights(null)} icons={icons} />
+          <CloseButton label={locale.close} onClick={ai.closeInsights} icons={icons} />
           <div
             style={{
               display: "flex",
@@ -77,7 +77,7 @@ export function AIPanels({
 
       {ai.chart && (
         <div style={{ ...strip, padding: 8 }}>
-          <CloseButton label={locale.close} onClick={() => ai.setChart(null)} icons={icons} />
+          <CloseButton label={locale.close} onClick={ai.closeChart} icons={icons} />
           {ai.chart}
         </div>
       )}
@@ -121,7 +121,7 @@ export function AIPanels({
         </div>
       )}
 
-      {ai.error && !ai.result && (
+      {ai.error && (
         <div
           role="alert"
           style={{

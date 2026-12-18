@@ -26,13 +26,37 @@ export const columnLabel = (col: { title?: ReactNode; key: string }) =>
 const isValidColumn = <T>(col: ColumnType<T> | null | undefined): col is ColumnType<T> =>
   col != null && typeof col.key === "string";
 
-/** Leaf columns in declaration order (group columns are replaced by their leaves). */
-export function leafColumns<T>(columns: readonly (ColumnType<T> | null | undefined)[]): ColumnType<T>[] {
+type Inheritable<T> = Pick<ColumnType<T>, "hidden" | "pinned" | "defaultHidden" | "defaultPinned">;
+const INHERITED = ["hidden", "pinned", "defaultHidden", "defaultPinned"] as const;
+
+/**
+ * Leaf columns in declaration order (group columns are replaced by their leaves).
+ * `hidden` / `pinned` / `defaultHidden` / `defaultPinned` set on a group apply to
+ * leaves that don't set their own.
+ */
+export function leafColumns<T>(
+  columns: readonly (ColumnType<T> | null | undefined)[],
+  inherited?: Inheritable<T>,
+): ColumnType<T>[] {
   const out: ColumnType<T>[] = [];
   for (const col of columns) {
     if (!isValidColumn(col)) continue;
-    if (col.children && col.children.length > 0) out.push(...leafColumns(col.children));
-    else out.push(col);
+    if (col.children && col.children.length > 0) {
+      const next: Inheritable<T> = {};
+      for (const prop of INHERITED) {
+        const value = col[prop] ?? inherited?.[prop];
+        if (value !== undefined) (next as Record<string, unknown>)[prop] = value;
+      }
+      for (const leaf of leafColumns(col.children, next)) out.push(leaf);
+    } else if (inherited && INHERITED.some((prop) => col[prop] === undefined && inherited[prop] !== undefined)) {
+      const leaf = { ...col };
+      for (const prop of INHERITED) {
+        if (leaf[prop] === undefined && inherited[prop] !== undefined) (leaf as Record<string, unknown>)[prop] = inherited[prop];
+      }
+      out.push(leaf);
+    } else {
+      out.push(col);
+    }
   }
   return out;
 }
@@ -80,7 +104,7 @@ export function buildHeaderLayout<T>(columns: readonly (ColumnType<T> | null | u
             leafKeys: childLeaves,
           });
         }
-        leaves.push(...childLeaves);
+        for (const leaf of childLeaves) leaves.push(leaf);
       } else {
         leafLevel.set(col.key, level);
         parentOf.set(col.key, parent);
@@ -125,6 +149,42 @@ export interface SortEntry {
 }
 
 /**
+ * Ranks every row's `field` value: equal values share a rank, empty values get -1.
+ * Each distinct value is compared only against other distinct values, so a column
+ * with few distinct values sorts with integer comparisons instead of the collator.
+ */
+function rankValues(rows: readonly DataRecord[], field: string): Int32Array {
+  const n = rows.length;
+  const slotOf = new Int32Array(n);
+  const slots = new Map<unknown, number>();
+  const values: unknown[] = [];
+  for (let i = 0; i < n; i++) {
+    const value = rows[i][field];
+    if (value == null) {
+      slotOf[i] = -1;
+      continue;
+    }
+    let slot = slots.get(value);
+    if (slot === undefined) {
+      slot = values.length;
+      slots.set(value, slot);
+      values.push(value);
+    }
+    slotOf[i] = slot;
+  }
+  const order = values.map((_, i) => i).sort((a, b) => compareValues(values[a], values[b]) || 0);
+  const rankOfSlot = new Int32Array(values.length);
+  let rank = 0;
+  for (let k = 0; k < order.length; k++) {
+    if (k > 0 && compareValues(values[order[k - 1]], values[order[k]]) !== 0) rank++;
+    rankOfSlot[order[k]] = rank;
+  }
+  const ranks = new Int32Array(n);
+  for (let i = 0; i < n; i++) ranks[i] = slotOf[i] < 0 ? -1 : rankOfSlot[slotOf[i]];
+  return ranks;
+}
+
+/**
  * Stable multi-column sort. Null/undefined values always sort last regardless
  * of direction; custom `sorter` functions receive whole records.
  */
@@ -136,27 +196,30 @@ export function sortRows<T extends DataRecord>(
   if (sorts.length === 0) return rows as T[];
   const specs = sorts.map((s) => {
     const col = columnsByKey.get(s.key);
+    const sorter = typeof col?.sorter === "function" ? col.sorter : null;
     return {
       dir: s.direction === "asc" ? 1 : -1,
-      field: col ? fieldOf(col) : s.key,
-      sorter: typeof col?.sorter === "function" ? col.sorter : null,
+      sorter,
+      ranks: sorter ? null : rankValues(rows, col ? fieldOf(col) : s.key),
     };
   });
-  return [...rows].sort((a, b) => {
-    for (const { dir, field, sorter } of specs) {
+  const order = Array.from({ length: rows.length }, (_, i) => i);
+  order.sort((a, b) => {
+    for (const { dir, sorter, ranks } of specs) {
       let cmp: number;
       if (sorter) {
-        cmp = sorter(a, b) * dir;
+        cmp = sorter(rows[a], rows[b]) * dir;
       } else {
-        const av = a[field];
-        const bv = b[field];
-        if (av == null || bv == null) cmp = av == null ? (bv == null ? 0 : 1) : -1;
-        else cmp = compareValues(av, bv) * dir;
+        const ra = ranks![a];
+        const rb = ranks![b];
+        if (ra < 0 || rb < 0) cmp = ra < 0 ? (rb < 0 ? 0 : 1) : -1;
+        else cmp = (ra - rb) * dir;
       }
       if (cmp !== 0 && !Number.isNaN(cmp)) return cmp;
     }
-    return 0;
+    return a - b;
   });
+  return order.map((i) => rows[i]);
 }
 
 // ─── Filtering ──────────────────────────────────────────────────────────────
@@ -302,24 +365,52 @@ export function describeFilter(
 
 export function computeAggregate(values: unknown[], fn: AggregateFunction): unknown {
   if (typeof fn === "function") return fn(values);
-  const nums = values.filter((v): v is number => typeof v === "number" && !Number.isNaN(v));
+  if (fn === "count") return values.length;
+  // Loops instead of Math.min(...nums): spreading a large group overflows the call stack.
+  let sum = 0;
+  let count = 0;
+  let min = Infinity;
+  let max = -Infinity;
+  for (const v of values) {
+    if (typeof v !== "number" || Number.isNaN(v)) continue;
+    sum += v;
+    count++;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
   switch (fn) {
-    case "count":
-      return values.length;
     case "sum":
-      return nums.reduce((a, b) => a + b, 0);
+      return sum;
     case "avg":
-      return nums.length ? nums.reduce((a, b) => a + b, 0) / nums.length : undefined;
+      return count ? sum / count : undefined;
     case "min":
-      return nums.length ? Math.min(...nums) : undefined;
+      return count ? min : undefined;
     case "max":
-      return nums.length ? Math.max(...nums) : undefined;
+      return count ? max : undefined;
     default:
       return undefined;
   }
 }
 
 // ─── Misc ───────────────────────────────────────────────────────────────────
+
+/** Plain-text form of a cell value, as displayed by default (also used for copy). */
+export function valueToText(value: unknown): string {
+  if (value == null || typeof value === "function") return "";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean" || typeof value === "bigint") return String(value);
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? "" : value.toLocaleString();
+  if (Array.isArray(value)) return value.map((v) => (v != null && typeof v === "object" ? safeJson(v) : String(v ?? ""))).join(", ");
+  return safeJson(value);
+}
+
+function safeJson(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? String(value);
+  } catch {
+    return String(value);
+  }
+}
 
 export const toKey = (key: React.Key | null | undefined) => String(key);
 

@@ -6,6 +6,33 @@ import { darkTheme, lightTheme, themeToCss } from "./theme";
  * wrapped in `:where()` so it has zero specificity — any user `className`
  * (Tailwind, CSS modules, …) overrides it without `!important`.
  */
+/**
+ * Static values for the tokens derived with `color-mix()`, for browsers without it
+ * (Safari < 16.2, Chrome < 111). Without these, opaque surfaces such as pinned
+ * columns would turn transparent and show scrolled content through them.
+ */
+const SHARED_FALLBACK = {
+  focusRing: "rgba(24, 144, 255, 0.6)",
+  rowSelectedBg: "rgba(24, 144, 255, 0.08)",
+  rowSelectedHoverBg: "rgba(24, 144, 255, 0.14)",
+};
+const LIGHT_FALLBACK = {
+  ...SHARED_FALLBACK,
+  headerBg: "#f8f8f8",
+  pinnedColumnBg: "#f8f8f8",
+  footerBg: "#f8f8f8",
+  expandedRowBg: "#fafafa",
+  groupHeaderBg: "#f6f9ff",
+};
+const DARK_FALLBACK = {
+  ...SHARED_FALLBACK,
+  headerBg: "#171717",
+  pinnedColumnBg: "#171717",
+  footerBg: "#171717",
+  expandedRowBg: "#141414",
+  groupHeaderBg: "#10151c",
+};
+
 export function buildStylesheet(rootId: string, isDark: boolean): string {
   const S = `[data-bt-root="${rootId.replace(/["\\]/g, "\\$&")}"]`;
   // Zero-specificity wrapper. Pseudo-elements aren't allowed inside :where(), so they stay outside it.
@@ -18,9 +45,11 @@ export function buildStylesheet(rootId: string, isDark: boolean): string {
         return m ? `:where(${sel.slice(0, m.index)})${m[1]}` : `:where(${sel})`;
       })
       .join(", ");
-  const layers =
-    "linear-gradient(var(--bt-row-state), var(--bt-row-state)), linear-gradient(var(--bt-row-bg), var(--bt-row-bg))";
+  const state = "linear-gradient(var(--bt-row-state), var(--bt-row-state))";
+  const rowBg = "linear-gradient(var(--bt-row-bg), var(--bt-row-bg))";
 
+  // Rows paint a plain background color; the hover/selected tint is layered on top
+  // only for rows that need it, so idle rows don't paint gradient layers while scrolling.
   return `
 ${w("&")}{${themeToCss(isDark ? darkTheme : lightTheme)}}
 @keyframes bt-pulse{0%,100%{opacity:1}50%{opacity:.5}}
@@ -28,22 +57,36 @@ ${w("&")}{${themeToCss(isDark ? darkTheme : lightTheme)}}
 @keyframes bt-drawer-in{from{transform:translateX(100%)}to{transform:translateX(0)}}
 @keyframes bt-pop-in{from{opacity:0;transform:scale(.98)}to{opacity:1;transform:none}}
 
-${w("& [data-bt-row]")}{--bt-row-state:transparent;--bt-row-bg:transparent;background-image:${layers}}
-${w("& [data-bt-row]:not([data-bt-static]):hover")}{--bt-row-state:var(--bt-row-hover-bg)}
-${w('& [data-bt-row][aria-selected="true"]')}{--bt-row-state:var(--bt-row-selected-bg)}
+${w("& [data-bt-row]")}{--bt-row-state:transparent;--bt-row-bg:transparent;background-color:var(--bt-row-bg)}
+${w("& [data-bt-row]:not([data-bt-static]):hover")}{--bt-row-state:var(--bt-row-hover-bg);background-image:${state}}
+${w('& [data-bt-row][aria-selected="true"]')}{--bt-row-state:var(--bt-row-selected-bg);background-image:${state}}
 ${w('& [data-bt-row][aria-selected="true"]:not([data-bt-static]):hover')}{--bt-row-state:var(--bt-row-selected-hover-bg)}
 ${w("& [data-bt-pinned-row]")}{background-color:var(--bt-pinned-row-bg)}
-${w("& [data-bt-cell][data-bt-pinned]")}{background-color:var(--bt-pinned-column-bg);background-image:${layers}}
+${w("& [data-bt-pinned-row][data-bt-row-bg]")}{background-image:${rowBg}}
+${w("& [data-bt-pinned-row][data-bt-row-bg]:not([data-bt-static]):hover, & [data-bt-pinned-row][data-bt-row-bg][aria-selected=\"true\"]")}{background-image:${state},${rowBg}}
+${w("& [data-bt-cell]")}{grid-row:1;display:flex;align-items:center;justify-content:flex-start;text-align:left;min-width:0;overflow:hidden;box-sizing:border-box;padding:0 8px;border-bottom:1px solid var(--bt-border)}
+${w("& [data-bt-cell][data-bt-system]")}{justify-content:center;padding:0}
+${w("& [data-bt-row][data-bt-dynamic] > [data-bt-cell]:not([data-bt-system])")}{padding:6px 8px}
+${w("& [data-bt-cell][data-bt-pinned]")}{position:sticky;z-index:1;background-color:var(--bt-pinned-column-bg)}
+${w("& [data-bt-row][data-bt-row-bg] > [data-bt-cell][data-bt-pinned]")}{background-image:${rowBg}}
+${w('& [data-bt-row]:not([data-bt-static]):hover > [data-bt-cell][data-bt-pinned], & [data-bt-row][aria-selected="true"] > [data-bt-cell][data-bt-pinned]')}{background-image:${state}}
+${w('& [data-bt-row][data-bt-row-bg]:not([data-bt-static]):hover > [data-bt-cell][data-bt-pinned], & [data-bt-row][data-bt-row-bg][aria-selected="true"] > [data-bt-cell][data-bt-pinned]')}{background-image:${state},${rowBg}}
+${w('& [data-bt-cell][data-bt-pin-edge="left"]')}{box-shadow:inset -1px 0 0 var(--bt-border)}
+${w('& [data-bt-cell][data-bt-pin-edge="right"]')}{box-shadow:inset 1px 0 0 var(--bt-border)}
+${w("& [data-bt-cell-content]")}{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+${w("& [data-bt-row][data-bt-dynamic] > [data-bt-cell] > [data-bt-cell-content]")}{white-space:normal;overflow-wrap:anywhere}
+${w("& [data-bt-cell-editor]")}{flex:1 1 auto;min-width:0;align-self:stretch;display:flex;align-items:center}
+${w("& [data-bt-row-grip]")}{display:flex;align-items:center;justify-content:center;width:100%;height:100%;cursor:grab;touch-action:none;color:var(--bt-text-muted)}
 ${w("& [data-bt-row][data-dragging]")}{opacity:.45}
 ${w("& [data-bt-row][data-drop]::after")}{content:"";position:absolute;left:0;right:0;height:2px;background:var(--bt-drag-indicator);z-index:4;pointer-events:none}
 ${w('& [data-bt-row][data-drop="before"]::after')}{top:-1px}
 ${w('& [data-bt-row][data-drop="after"]::after')}{bottom:-1px}
-${w("& [data-bt-clickable] [data-bt-cell]")}{cursor:pointer}
+${w("& [data-bt-row][data-bt-clickable] > [data-bt-cell]")}{cursor:pointer}
 ${w("& [data-bt-shimmer]")}{background:var(--bt-shimmer);border-radius:4px;animation:bt-pulse 2s cubic-bezier(.4,0,.6,1) infinite}
 
 ${w("& [data-bt-header][data-bt-sep]::after")}{content:"";position:absolute;top:25%;bottom:25%;right:0;width:1px;background:var(--bt-border);pointer-events:none}
-${w("& [data-bt-grip]")}{opacity:0;transition:opacity .15s}
-${w("& [data-bt-header]:hover [data-bt-grip], & [data-bt-header]:focus-visible [data-bt-grip]")}{opacity:.55}
+${w("& [data-bt-grip]")}{opacity:.3;transition:opacity .15s}
+${w("& [data-bt-header]:hover [data-bt-grip], & [data-bt-header]:focus-visible [data-bt-grip]")}{opacity:.7}
 ${w("& [data-bt-sort-hint]")}{opacity:0;transition:opacity .15s}
 ${w("& [data-bt-header]:hover [data-bt-sort-hint]")}{opacity:.35}
 ${w("& [data-bt-resize-line]")}{opacity:0;transition:opacity .15s}
@@ -95,8 +138,12 @@ ${w("& [data-bt-scroll]::-webkit-scrollbar-track, & [data-bt-scroll]::-webkit-sc
 ${w("& [data-bt-scroll]::-webkit-scrollbar-thumb")}{background:var(--bt-scrollbar-thumb);border-radius:4px;border:2px solid transparent;background-clip:content-box}
 ${w("& [data-bt-scroll]::-webkit-scrollbar-thumb:hover")}{background-color:color-mix(in srgb,var(--bt-scrollbar-thumb),var(--bt-text) 20%)}
 
+@supports not (color: color-mix(in srgb, red, blue)){
+${w("&")}{${themeToCss(isDark ? DARK_FALLBACK : LIGHT_FALLBACK)}}
+}
+
 @media (prefers-reduced-motion: reduce){
-${w("& [data-bt-shimmer], & [data-bt-menu], & [data-bt-drawer], & [data-bt-row], & [data-bt-chevron]")}{animation:none!important;transition:none!important}
+${w("& [data-bt-shimmer], & [data-bt-menu], & [data-bt-drawer], & [data-bt-row], & [data-bt-chevron], & [data-bt-animated], & [data-bt-btn], & [data-bt-btn] svg, & [data-bt-input], & [data-bt-check]")}{animation:none!important;transition:none!important}
 }
 `;
 }

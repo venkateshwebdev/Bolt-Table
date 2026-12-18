@@ -68,6 +68,40 @@ describe("sortRows", () => {
     expect(compareValues(new Date(2020, 0, 2), new Date(2020, 0, 1))).toBeGreaterThan(0);
     expect(compareValues(true, false)).toBeGreaterThan(0);
   });
+
+  it("orders exactly like a direct comparator sort on messy data", () => {
+    let seed = 7;
+    const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const pool = ["a", "A", "b", "item2", "Item10", "item10", "ä", "", " ", null, undefined];
+    const data = Array.from({ length: 600 }, (_, i) => ({
+      id: i,
+      name: pool[Math.floor(rand() * pool.length)],
+      age: rand() < 0.15 ? null : Math.floor(rand() * 8),
+    }));
+    // Reference: the straightforward stable comparator sort.
+    const reference = (sorts: { key: string; direction: "asc" | "desc" }[]) =>
+      [...data].sort((a: any, b: any) => {
+        for (const s of sorts) {
+          const field = cols.get(s.key).dataIndex;
+          const av = a[field];
+          const bv = b[field];
+          const dir = s.direction === "asc" ? 1 : -1;
+          const cmp = av == null || bv == null ? (av == null ? (bv == null ? 0 : 1) : -1) : compareValues(av, bv) * dir;
+          if (cmp !== 0) return cmp;
+        }
+        return 0;
+      });
+    const cases: { key: string; direction: "asc" | "desc" }[][] = [
+      [{ key: "c_name", direction: "asc" }],
+      [{ key: "c_name", direction: "desc" }],
+      [{ key: "c_age", direction: "desc" }],
+      [{ key: "c_age", direction: "asc" }, { key: "c_name", direction: "desc" }],
+      [{ key: "c_name", direction: "asc" }, { key: "c_age", direction: "asc" }],
+    ];
+    for (const sorts of cases) {
+      expect(sortRows(data, sorts, cols).map((r) => r.id)).toEqual(reference(sorts).map((r) => r.id));
+    }
+  });
 });
 
 describe("column filters", () => {

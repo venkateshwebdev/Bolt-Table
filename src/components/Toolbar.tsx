@@ -85,6 +85,7 @@ export function Toolbar({
     >
       <div
         aria-hidden={aiOpen || undefined}
+        data-bt-animated=""
         style={{
           display: "flex",
           alignItems: "center",
@@ -378,6 +379,7 @@ function AIBar({
     <div
       className={classNames.aiBar}
       aria-hidden={!open || undefined}
+      data-bt-animated=""
       style={{
         position: "absolute",
         inset: 0,
@@ -407,6 +409,7 @@ function AIBar({
         disabled={state.loading}
         onChange={(e) => state.setQuery(e.target.value)}
         onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
           if (e.key === "Enter") state.submit();
           if (e.key === "Escape" && !only) state.closeBar();
         }}

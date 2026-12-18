@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import React, { useCallback, useMemo, useRef, useState } from "react";
 
 import { useIsomorphicLayoutEffect, useLatest } from "./hooks";
 import type { ColumnPersistenceConfig, ColumnType } from "./types";
@@ -78,6 +78,45 @@ function reconcileOrder(order: string[], propKeys: string[]): string[] {
 
 const resolve = <V,>(ov: Override<V> | undefined, prop: V | undefined, fallback: V): V =>
   ov && ov.base === prop ? ov.value : (prop ?? fallback);
+
+interface SavedLayout {
+  order?: string[];
+  widths?: Record<string, number>;
+  hidden?: Record<string, boolean>;
+  pinned?: Record<string, Pin>;
+}
+
+/** Reads and validates a persisted layout; malformed entries are dropped. */
+function readSavedLayout(storageKey: string): SavedLayout | null {
+  let raw: unknown;
+  try {
+    const text = localStorage.getItem(storageKey);
+    if (!text) return null;
+    raw = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== "object") return null;
+  const src = raw as Record<string, unknown>;
+  const record = <V,>(value: unknown, read: (v: unknown) => V | undefined): Record<string, V> | undefined => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    const out: Record<string, V> = {};
+    for (const [k, v] of Object.entries(value)) {
+      const parsed = read(v);
+      if (parsed !== undefined) out[k] = parsed;
+    }
+    return out;
+  };
+  return {
+    order: Array.isArray(src.order) ? src.order.filter((k): k is string => typeof k === "string") : undefined,
+    widths: record(src.widths, (w) => {
+      const n = Number(w);
+      return w != null && w !== "" && Number.isFinite(n) && n > 0 ? Math.max(MIN_COLUMN_WIDTH, Math.round(n)) : undefined;
+    }),
+    hidden: record(src.hidden, (h) => (typeof h === "boolean" ? h : undefined)),
+    pinned: record(src.pinned, (p): Pin | undefined => (p === "left" || p === "right" ? p : p === false ? false : undefined)),
+  };
+}
 
 export function useColumnState<T>(opts: Options<T>): ColumnState<T> {
   const { columns: rawColumns, persistence } = opts;
@@ -178,51 +217,66 @@ export function useColumnState<T>(opts: Options<T>): ColumnState<T> {
   const loadedKeyRef = useRef<string | null>(null);
   // The save effect runs in the same commit as the load; skip that one pass so it can't overwrite storage with pre-load state.
   const skipSaveRef = useRef(false);
+  // Saved entries for columns that aren't in `columns` yet (e.g. loaded asynchronously). Applied when they appear, kept on save.
+  const pendingRef = useRef<SavedLayout>({});
 
-  // Load before paint so persisted layouts never flash. Runs only on the client.
+  const applySaved = (saved: SavedLayout, present: Map<string, ColumnType<T>>): SavedLayout => {
+    const pending: SavedLayout = {};
+    const take = <V,>(
+      entries: Record<string, V> | undefined,
+      setter: React.Dispatch<React.SetStateAction<Map<string, Override<V>>>>,
+      baseOf: (col: ColumnType<T>) => V | undefined,
+      bucket: "widths" | "hidden" | "pinned",
+    ) => {
+      if (!entries) return;
+      const now: Array<[string, Override<V>]> = [];
+      for (const [k, value] of Object.entries(entries)) {
+        const col = present.get(k);
+        if (col) now.push([k, { value, base: baseOf(col) }]);
+        else ((pending[bucket] ??= {}) as Record<string, V>)[k] = value;
+      }
+      if (now.length > 0) setter((prev) => new Map([...prev, ...now]));
+    };
+    if (persistWidths) take(saved.widths, setWidths, (c) => c.width, "widths");
+    if (persistVisibility) take(saved.hidden, setHiddenMap, (c) => c.hidden, "hidden");
+    if (persistPinned) take(saved.pinned, setPinnedMap, (c) => c.pinned, "pinned");
+    if (persistOrder && saved.order && saved.order.some((k) => !present.has(k))) pending.order = saved.order;
+    return pending;
+  };
+
+  // Load before paint so persisted layouts never flash. Runs only on the client, once columns exist.
+  const hasColumns = leaves.length > 0;
   useIsomorphicLayoutEffect(() => {
-    if (!storageKey || loadedKeyRef.current === storageKey) return;
+    if (!storageKey || loadedKeyRef.current === storageKey || !hasColumns) return;
+    const switching = loadedKeyRef.current !== null;
     loadedKeyRef.current = storageKey;
     skipSaveRef.current = true;
-    let saved: {
-      order?: string[];
-      widths?: Record<string, number>;
-      hidden?: Record<string, boolean>;
-      pinned?: Record<string, Pin>;
-    };
-    try {
-      const raw = localStorage.getItem(storageKey);
-      if (!raw) return;
-      saved = JSON.parse(raw);
-    } catch {
-      return;
+    pendingRef.current = {};
+    if (switching) {
+      // A different saved view: start from the column props, not the previous view's layout.
+      setOrderState(null);
+      setWidths(new Map());
+      setHiddenMap(new Map());
+      setPinnedMap(new Map());
     }
-    const props = new Map(leavesRef.current.map((c) => [c.key, c]));
-    if (persistOrder && Array.isArray(saved.order)) {
-      setOrderState({ order: saved.order.filter((k) => typeof k === "string"), base: propKeysRef.current });
-    }
-    if (persistWidths && saved.widths) {
-      const next = new Map<string, Override<number>>();
-      for (const [k, w] of Object.entries(saved.widths)) {
-        if (props.has(k) && Number.isFinite(Number(w))) next.set(k, { value: Number(w), base: props.get(k)!.width });
-      }
-      setWidths(next);
-    }
-    if (persistVisibility && saved.hidden) {
-      const next = new Map<string, Override<boolean>>();
-      for (const [k, h] of Object.entries(saved.hidden)) {
-        if (props.has(k)) next.set(k, { value: !!h, base: props.get(k)!.hidden });
-      }
-      setHiddenMap(next);
-    }
-    if (persistPinned && saved.pinned) {
-      const next = new Map<string, Override<Pin>>();
-      for (const [k, p] of Object.entries(saved.pinned)) {
-        if (props.has(k)) next.set(k, { value: p === "left" || p === "right" ? p : false, base: props.get(k)!.pinned });
-      }
-      setPinnedMap(next);
-    }
-  }, [storageKey]);
+    const saved = readSavedLayout(storageKey);
+    if (!saved) return;
+    if (persistOrder && saved.order) setOrderState({ order: saved.order, base: propKeysRef.current });
+    pendingRef.current = applySaved(saved, new Map(leavesRef.current.map((c) => [c.key, c])));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storageKey, hasColumns]);
+
+  // Columns that arrive after the load pick up their saved values.
+  useIsomorphicLayoutEffect(() => {
+    const pending = pendingRef.current;
+    if (!storageKey || loadedKeyRef.current !== storageKey) return;
+    if (!pending.widths && !pending.hidden && !pending.pinned && !pending.order) return;
+    const present = new Map(leaves.map((c) => [c.key, c]));
+    const next = applySaved({ widths: pending.widths, hidden: pending.hidden, pinned: pending.pinned }, present);
+    if (pending.order && pending.order.some((k) => !present.has(k))) next.order = pending.order;
+    pendingRef.current = next;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [leaves]);
 
   useIsomorphicLayoutEffect(() => {
     if (!storageKey || loadedKeyRef.current !== storageKey) return;
@@ -230,20 +284,26 @@ export function useColumnState<T>(opts: Options<T>): ColumnState<T> {
       skipSaveRef.current = false;
       return;
     }
-    const data: Record<string, unknown> = {};
-    if (persistOrder && orderState) data.order = order;
+    const pending = pendingRef.current;
+    const data: SavedLayout = {};
+    if (persistOrder && orderState) {
+      // Keep saved positions of columns that haven't arrived yet.
+      data.order = pending.order
+        ? reconcileOrder(order, [...pending.order, ...order.filter((k) => !pending.order!.includes(k))])
+        : order;
+    }
     if (persistWidths) {
-      const w: Record<string, number> = {};
+      const w: Record<string, number> = { ...pending.widths };
       widths.forEach((ov, k) => (w[k] = ov.value));
       data.widths = w;
     }
     if (persistVisibility) {
-      const h: Record<string, boolean> = {};
+      const h: Record<string, boolean> = { ...pending.hidden };
       hidden.forEach((ov, k) => (h[k] = ov.value));
       data.hidden = h;
     }
     if (persistPinned) {
-      const p: Record<string, Pin> = {};
+      const p: Record<string, Pin> = { ...pending.pinned };
       pinned.forEach((ov, k) => (p[k] = ov.value));
       data.pinned = p;
     }

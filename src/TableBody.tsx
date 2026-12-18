@@ -1,18 +1,11 @@
 "use client";
 
-import type { VirtualItem, Virtualizer } from "@tanstack/react-virtual";
-import React, {
-  CSSProperties,
-  createContext,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import type { VirtualItem } from "@tanstack/react-virtual";
+import React, { CSSProperties, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 import type { ClassNamesTypes, StylesTypes } from "./BoltTable";
-import { useIsomorphicLayoutEffect } from "./hooks";
+import { type RowVirtualizer, useIsomorphicLayoutEffect, useLatest, useVirtualItems } from "./hooks";
 import {
   type BoltTableIcons,
   ChevronRightIcon,
@@ -29,6 +22,7 @@ import {
   fieldOf,
   isPlainColor,
   isSystemKey,
+  valueToText,
   warnOnce,
 } from "./utils";
 
@@ -95,14 +89,18 @@ export interface GroupHeaderRecord {
 export const isGroupHeader = (r: DataRecord): r is DataRecord & GroupHeaderRecord =>
   r.__bt_group_header__ === true;
 export const isShimmerRow = (r: DataRecord) => r.__bt_shimmer__ === true;
-export const TREE_LEVEL = "__bt_tree_level__";
-export const TREE_HAS_CHILDREN = "__bt_tree_has_children__";
-export const TREE_EXPANDED = "__bt_tree_expanded__";
+
+/** Tree position of a row. Kept beside the record (never on it) so callbacks receive your original objects. */
+export interface TreeMeta {
+  level: number;
+  hasChildren: boolean;
+  expanded: boolean;
+}
 
 export interface TableBodyProps {
   /** Rows for the virtualized section (current page, shimmer rows or group headers). */
   data: DataRecord[];
-  /** Columns to render, in visual order (a subset when column virtualization is on). */
+  /** Visible columns in visual order. With column virtualization only the columns in view render cells. */
   orderedColumns: ColumnType<DataRecord>[];
   /** Column key → 1-based CSS grid column index in the full grid. */
   columnGridIndexMap: Map<string, number>;
@@ -110,22 +108,28 @@ export interface TableBodyProps {
   columnOffsets: Map<string, number>;
   /** Keys of the outermost pinned columns (draw a divider on their inner edge). */
   pinEdges: { left?: string; right?: string };
-  gridTemplateColumns: string;
-  scrollAreaWidth: number;
-  rowVirtualizer: Virtualizer<HTMLDivElement, Element>;
+  /** Row virtualizer. Instances from BoltTable re-render only this body when the visible rows change. */
+  rowVirtualizer: RowVirtualizer;
   /** Attach the virtualizer's measurement observer to rows (dynamic heights / expanded rows). */
   measureRows: boolean;
   bodyGridRow: number;
   headerHeight: number;
   rowHeight: number;
   enableDynamicRowHeight?: boolean;
+  /** Only render cells for the columns scrolled into view (pinned columns always render). */
+  enableColumnVirtualization?: boolean;
   isLoading?: boolean;
   getRowKey: (record: DataRecord, index: number) => string;
   selectedKeys?: ReadonlySet<string>;
-  expandedKeys?: ReadonlySet<string>;
+  expandedKeys?: { has(key: string): boolean };
+  /** Tree position of each displayed record (tree data only). */
+  treeMeta?: ReadonlyMap<object, TreeMeta>;
   pinnedTopData?: DataRecord[];
   pinnedBottomData?: DataRecord[];
   onPinnedHeightChange?: (top: number, bottom: number) => void;
+  /** Reports the virtual content height (capped at `totalSizeCap`) so the table can size itself to its content. */
+  onTotalSizeChange?: (size: number) => void;
+  totalSizeCap?: number;
   selection?: BodySelection;
   expansion?: BodyExpansion;
   tree?: BodyTree;
@@ -141,23 +145,68 @@ export interface TableBodyProps {
   icons?: BoltTableIcons;
   locale?: BoltTableLocale;
   enableRowAnimation?: boolean;
+  /** Rows respond to clicks (pointer cursor). */
+  clickable?: boolean;
   /** Number of header rows, for `aria-rowindex`. */
   headerRowCount?: number;
+  /** Rows before each section, for `aria-rowindex` (defaults to the header row count). */
+  rowIndexOffsets?: { top: number; body: number; bottom: number };
 }
 
 type Section = "body" | "top" | "bottom";
 
-interface BodyContextValue extends TableBodyProps {
+/** Everything rows and cells read that isn't per-row. Changes rarely, so memoized rows stay put while scrolling. */
+interface BodyEnv {
+  rowHeight: number;
+  dynamic: boolean;
+  isLoading: boolean;
   firstDataColumnKey?: string;
+  columnCount: number;
+  rowIndexOffsets: { top: number; body: number; bottom: number };
+  animate: boolean;
+  clickable: boolean;
+  selection?: BodySelection;
+  expansion?: BodyExpansion;
+  tree?: BodyTree;
+  grouping?: BodyGrouping;
+  onEdit?: BodyEditing["onEdit"];
+  onEditComplete?: BodyEditing["onComplete"];
+  rowDrag?: BodyRowDrag;
+  rowClassName?: TableBodyProps["rowClassName"];
+  rowStyle?: TableBodyProps["rowStyle"];
+  cellStyle?: TableBodyProps["cellStyle"];
+  cellClassName?: TableBodyProps["cellClassName"];
+  classNames?: ClassNamesTypes;
+  styles?: StylesTypes;
+  icons?: BoltTableIcons;
   locale: BoltTableLocale;
+  lazyCache: LazyCache;
 }
 
-const BodyContext = createContext<BodyContextValue | null>(null);
-const useBody = () => useContext(BodyContext)!;
+/** Resolved `lazyLoad` values per record and column, so rows scrolled back into view don't fetch again. */
+type LazyCache = WeakMap<object, Map<string, LazyEntry>>;
+interface LazyEntry {
+  done: boolean;
+  failed: boolean;
+  value: unknown;
+  promise: Promise<void>;
+}
+
+/** A column's placement in the grid. One object per column, reused by every row so memoized cells can bail out. */
+interface CellSlot {
+  col: ColumnType<DataRecord>;
+  gridColumn: number;
+  pinned: "left" | "right" | false;
+  offset?: number;
+  edge?: "left" | "right";
+  system: boolean;
+}
 
 const SHIMMER_WIDTHS = [55, 70, 45, 80, 60, 50, 75, 65, 40, 72];
 export const Z_PINNED_CELL = 1;
 const Z_PINNED_ROWS = 5;
+const COLUMN_OVERSCAN = 2;
+const INITIAL_VIEWPORT_WIDTH = 1920;
 
 const ALIGN: Record<string, CSSProperties["justifyContent"]> = {
   left: "flex-start",
@@ -169,17 +218,9 @@ const ALIGN: Record<string, CSSProperties["justifyContent"]> = {
 
 /** Renders raw cell values safely (booleans, dates and objects would otherwise render blank or crash). */
 function formatValue(value: unknown): React.ReactNode {
-  if (value == null) return "";
   if (typeof value === "string" || typeof value === "number") return value;
-  if (typeof value === "boolean" || typeof value === "bigint") return String(value);
-  if (value instanceof Date) return Number.isNaN(value.getTime()) ? "" : value.toLocaleString();
   if (React.isValidElement(value)) return value;
-  if (Array.isArray(value)) return value.map((v) => (typeof v === "object" ? JSON.stringify(v) : String(v))).join(", ");
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
+  return valueToText(value);
 }
 
 function renderContent(col: ColumnType<DataRecord>, value: unknown, record: DataRecord, index: number) {
@@ -251,11 +292,17 @@ function EditableCell({
       ),
     [column.editorOptions],
   );
+  const selectedIndex =
+    editorType === "select"
+      ? options.findIndex((o) => Object.is(o.value, value) || (value != null && String(o.value) === String(value)))
+      : -1;
   const initialDraft =
     editorType === "date"
       ? toDateInputValue(value)
       : editorType === "select"
-        ? String(Math.max(0, options.findIndex((o) => Object.is(o.value, value) || String(o.value) === String(value))))
+        ? selectedIndex >= 0
+          ? String(selectedIndex)
+          : ""
         : String(value ?? "");
   const [draft, setDraft] = useState(initialDraft);
   const doneRef = useRef(false);
@@ -271,14 +318,22 @@ function EditableCell({
   const finish = (next: unknown, changed: boolean) => {
     if (doneRef.current) return;
     doneRef.current = true;
-    if (changed && column.dataIndex) onEdit(next, record, column.dataIndex, rowIndex);
+    if (changed) onEdit(next, record, fieldOf(column), rowIndex);
     onComplete();
   };
 
   const commitDraft = (raw: string) => {
     let next: unknown = raw;
-    if (editorType === "select") next = options[Number(raw)]?.value;
-    else if (editorType === "number" || (typeof value === "number" && editorType === "text")) {
+    if (editorType === "select") {
+      // No option chosen (the value matched none): leave the value alone.
+      if (raw === "") return finish(undefined, false);
+      next = options[Number(raw)]?.value;
+    } else if (editorType === "date") {
+      // Hand back the same type the cell held (Date / timestamp / string).
+      if (raw && value instanceof Date) next = new Date(`${raw}T00:00:00`);
+      else if (raw && typeof value === "number") next = new Date(`${raw}T00:00:00`).getTime();
+      else if (!raw) next = value instanceof Date || typeof value === "number" ? null : "";
+    } else if (editorType === "number" || (typeof value === "number" && editorType === "text")) {
       next = raw.trim() === "" ? null : Number.isNaN(Number(raw)) ? raw : Number(raw);
     }
     const changed =
@@ -322,6 +377,7 @@ function EditableCell({
         }}
         style={{ ...EDITOR_STYLE, cursor: "pointer" }}
       >
+        {selectedIndex < 0 && <option value="" disabled hidden />}
         {options.map((opt, i) => (
           <option key={i} value={String(i)}>
             {opt.label}
@@ -347,31 +403,51 @@ function EditableCell({
   );
 }
 
-/** Resolves `column.lazyLoad` for one cell, showing a shimmer until it settles. */
+/** Resolves `column.lazyLoad` for one cell (once per record), showing a shimmer until it settles. */
 function LazyCellValue({
   column,
   record,
   rowIndex,
+  cache,
 }: {
   column: ColumnType<DataRecord>;
   record: DataRecord;
   rowIndex: number;
+  cache: LazyCache;
 }) {
-  const [state, setState] = useState<{ loaded: boolean; value: unknown }>({ loaded: false, value: undefined });
-  const lazyLoad = column.lazyLoad!;
+  const [, rerender] = useState(0);
+  const lazyLoad = useLatest(column.lazyLoad!);
+  const entry = cache.get(record)?.get(column.key);
   useEffect(() => {
+    let perRecord = cache.get(record);
+    if (!perRecord) cache.set(record, (perRecord = new Map()));
+    let current = perRecord.get(column.key);
+    if (!current || (current.done && current.failed)) {
+      const created: LazyEntry = { done: false, failed: false, value: undefined, promise: Promise.resolve() };
+      created.promise = Promise.resolve()
+        .then(() => lazyLoad.current(record))
+        .then(
+          (value) => {
+            created.value = value;
+          },
+          () => {
+            created.failed = true;
+          },
+        )
+        .then(() => {
+          created.done = true;
+        });
+      perRecord.set(column.key, (current = created));
+    }
+    if (current.done) return;
     let cancelled = false;
-    setState({ loaded: false, value: undefined });
-    lazyLoad(record).then(
-      (value) => !cancelled && setState({ loaded: true, value }),
-      () => !cancelled && setState({ loaded: true, value: undefined }),
-    );
+    current.promise.then(() => !cancelled && rerender((n) => n + 1));
     return () => {
       cancelled = true;
     };
-  }, [lazyLoad, record]);
-  if (!state.loaded) return <div data-bt-shimmer="" style={{ width: "60%", height: 14 }} />;
-  return <>{renderContent(column, state.value, record, rowIndex)}</>;
+  }, [cache, record, column.key, lazyLoad]);
+  if (!entry?.done) return <div data-bt-shimmer="" style={{ width: "60%", height: 14 }} />;
+  return <>{renderContent(column, entry.value, record, rowIndex)}</>;
 }
 
 // ─── Cells ──────────────────────────────────────────────────────────────────
@@ -408,55 +484,11 @@ const TOGGLE_BUTTON: CSSProperties = {
   flexShrink: 0,
 };
 
-interface CellLayout {
-  gridColumn: number;
-  pinned: "left" | "right" | false;
-  offset?: number;
-  edge?: "left" | "right";
-}
+const SYSTEM_SHIMMER = <div data-bt-shimmer="" style={{ width: 16, height: 16, borderRadius: 3 }} />;
 
-function cellBaseStyle(
-  ctx: BodyContextValue,
-  col: ColumnType<DataRecord>,
-  layout: CellLayout,
-): CSSProperties {
-  const style: CSSProperties = {
-    gridColumn: layout.gridColumn,
-    gridRow: 1,
-    display: "flex",
-    alignItems: "center",
-    justifyContent: isSystemKey(col.key) ? "center" : ALIGN[col.align ?? "left"],
-    textAlign: col.align ?? "left",
-    minWidth: 0,
-    overflow: "hidden",
-    boxSizing: "border-box",
-    padding: isSystemKey(col.key) ? 0 : ctx.enableDynamicRowHeight ? "6px 8px" : "0 8px",
-    borderBottom: `1px solid ${v("border")}`,
-  };
-  if (layout.pinned) {
-    style.position = "sticky";
-    style.zIndex = Z_PINNED_CELL;
-    if (layout.pinned === "left") style.left = layout.offset ?? 0;
-    else style.right = layout.offset ?? 0;
-  }
-  if (layout.edge === "left") style.boxShadow = `inset -1px 0 0 ${v("border")}`;
-  else if (layout.edge === "right") style.boxShadow = `inset 1px 0 0 ${v("border")}`;
-  return style;
-}
-
-function Cell({
-  col,
-  layout,
-  record,
-  rowKey,
-  rowIndex,
-  isSelected,
-  isExpanded,
-  isEditing,
-  shimmer,
-}: {
-  col: ColumnType<DataRecord>;
-  layout: CellLayout;
+interface CellProps {
+  slot: CellSlot;
+  env: BodyEnv;
   record: DataRecord;
   rowKey: string;
   rowIndex: number;
@@ -464,26 +496,50 @@ function Cell({
   isExpanded: boolean;
   isEditing: boolean;
   shimmer: boolean;
-}) {
-  const ctx = useBody();
-  const { classNames, styles, locale } = ctx;
-  const system = isSystemKey(col.key);
-  const extraClass = !shimmer && !system ? ctx.cellClassName?.(record, col) : undefined;
-  const extraStyle = !shimmer && !system ? ctx.cellStyle?.(record, col) : undefined;
+  /** Tree position, passed only to the tree's toggle column. */
+  treeMeta?: TreeMeta;
+  /** Pinned rows can't be dragged (their position isn't part of the scrolling list). */
+  inPinnedRow?: boolean;
+}
 
-  const style: CSSProperties = {
-    ...cellBaseStyle(ctx, col, layout),
-    ...(system ? undefined : col.style),
-    ...(layout.pinned ? styles?.pinnedCell : undefined),
-    ...styles?.cell,
-    ...extraStyle,
-  };
+// Static cell styling (flex layout, padding, border, sticky) lives in the scoped
+// stylesheet; inline styles only carry what differs per column, so mounting a
+// cell sets a handful of properties instead of a dozen.
+const Cell = React.memo(function Cell({
+  slot,
+  env,
+  record,
+  rowKey,
+  rowIndex,
+  isSelected,
+  isExpanded,
+  isEditing,
+  shimmer,
+  treeMeta,
+  inPinnedRow,
+}: CellProps) {
+  const { col, system } = slot;
+  const { classNames, styles, locale } = env;
+  const extraClass = !shimmer && !system ? env.cellClassName?.(record, col) : undefined;
+  const extraStyle = !shimmer && !system ? env.cellStyle?.(record, col) : undefined;
+
+  const style: CSSProperties = { gridColumn: slot.gridColumn };
+  if (slot.pinned === "left") style.left = slot.offset ?? 0;
+  else if (slot.pinned === "right") style.right = slot.offset ?? 0;
+  if (!system && col.align && col.align !== "left") {
+    style.justifyContent = ALIGN[col.align];
+    style.textAlign = col.align;
+  }
+  if (!system && col.style) Object.assign(style, col.style);
+  if (slot.pinned && styles?.pinnedCell) Object.assign(style, styles.pinnedCell);
+  if (styles?.cell) Object.assign(style, styles.cell);
+  if (extraStyle) Object.assign(style, extraStyle);
   if (isEditing) style.boxShadow = `inset 0 0 0 2px ${v("accent")}`;
 
   let content: React.ReactNode;
   if (shimmer) {
     content = system ? (
-      <div data-bt-shimmer="" style={{ width: 16, height: 16, borderRadius: 3 }} />
+      SYSTEM_SHIMMER
     ) : col.shimmerRender ? (
       col.shimmerRender()
     ) : (
@@ -496,8 +552,8 @@ function Cell({
         }}
       />
     );
-  } else if (col.key === SELECT_KEY && ctx.selection) {
-    const sel = ctx.selection;
+  } else if (col.key === SELECT_KEY && env.selection) {
+    const sel = env.selection;
     content = (
       <input
         data-bt-check=""
@@ -508,8 +564,8 @@ function Cell({
         onChange={(e) => sel.onToggle(record, rowKey, e)}
       />
     );
-  } else if (col.key === EXPAND_KEY && ctx.expansion) {
-    const exp = ctx.expansion;
+  } else if (col.key === EXPAND_KEY && env.expansion) {
+    const exp = env.expansion;
     if (exp.canExpand(record) && exp.showIcon(record)) {
       if (exp.expandIcon) {
         content = exp.expandIcon({
@@ -521,7 +577,7 @@ function Cell({
           record,
         });
       } else {
-        const custom = isExpanded ? ctx.icons?.chevronDown : ctx.icons?.chevronRight;
+        const custom = isExpanded ? env.icons?.chevronDown : env.icons?.chevronRight;
         content = (
           <button
             type="button"
@@ -539,39 +595,30 @@ function Cell({
         );
       }
     }
-  } else if (col.key === DRAG_KEY && ctx.rowDrag) {
-    const drag = ctx.rowDrag;
-    if (drag.isDraggable(record)) {
+  } else if (col.key === DRAG_KEY && env.rowDrag) {
+    const drag = env.rowDrag;
+    if (!inPinnedRow && drag.isDraggable(record)) {
       content = (
         <span
           data-bt-interactive=""
+          data-bt-row-grip=""
           title={locale.dragRow}
           onPointerDown={(e) => {
             if (e.button !== 0) return;
             drag.onStart(rowIndex, e);
           }}
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            width: "100%",
-            height: "100%",
-            cursor: "grab",
-            touchAction: "none",
-            color: v("textMuted"),
-          }}
         >
-          {ctx.icons?.gripVertical ?? <GripVerticalIcon style={{ width: 12, height: 12 }} />}
+          {env.icons?.gripVertical ?? <GripVerticalIcon style={{ width: 12, height: 12 }} />}
         </span>
       );
     }
-  } else {
+  } else if (!system) {
     const value = record[fieldOf(col)];
-    const editing = isEditing && ctx.editing && !!col.editable && !col.render;
-    const treeCol = ctx.tree && col.key === ctx.firstDataColumnKey;
-    const level = treeCol ? Number(record[TREE_LEVEL] ?? 0) : 0;
-    const hasChildren = !!treeCol && record[TREE_HAS_CHILDREN] === true;
-    const treeExpanded = !!treeCol && record[TREE_EXPANDED] === true;
+    const editing = isEditing && !!env.onEdit && !!col.editable && !col.render;
+    const treeCol = !!env.tree && col.key === env.firstDataColumnKey;
+    const level = treeCol ? (treeMeta?.level ?? 0) : 0;
+    const hasChildren = treeCol && !!treeMeta?.hasChildren;
+    const treeExpanded = treeCol && !!treeMeta?.expanded;
 
     const inner = editing ? (
       <EditableCell
@@ -579,11 +626,11 @@ function Cell({
         record={record}
         column={col}
         rowIndex={rowIndex}
-        onEdit={ctx.editing!.onEdit}
-        onComplete={ctx.editing!.onComplete}
+        onEdit={env.onEdit!}
+        onComplete={env.onEditComplete!}
       />
     ) : col.lazyLoad ? (
-      <LazyCellValue column={col} record={record} rowIndex={rowIndex} />
+      <LazyCellValue column={col} record={record} rowIndex={rowIndex} cache={env.lazyCache} />
     ) : (
       renderContent(col, value, record, rowIndex)
     );
@@ -596,7 +643,7 @@ function Cell({
               display: "inline-flex",
               alignItems: "center",
               flexShrink: 0,
-              paddingLeft: level * ctx.tree!.indentSize,
+              paddingLeft: level * env.tree!.indentSize,
               marginRight: 4,
             }}
           >
@@ -608,35 +655,18 @@ function Cell({
                 aria-label={treeExpanded ? locale.collapseRow : locale.expandRow}
                 onClick={(e) => {
                   e.stopPropagation();
-                  ctx.tree!.onToggle(rowKey);
+                  env.tree!.onToggle(rowKey);
                 }}
                 style={{ ...TOGGLE_BUTTON, color: v("textMuted") }}
               >
-                {ctx.tree!.expandIcon?.(treeExpanded, record, level) ?? <Chevron expanded={treeExpanded} />}
+                {env.tree!.expandIcon?.(treeExpanded, record, level) ?? <Chevron expanded={treeExpanded} />}
               </button>
             ) : (
               <span style={{ width: 20, flexShrink: 0 }} />
             )}
           </span>
         )}
-        {editing ? (
-          <div style={{ flex: "1 1 auto", minWidth: 0, alignSelf: "stretch", display: "flex", alignItems: "center" }}>
-            {inner}
-          </div>
-        ) : (
-          <div
-            data-bt-cell-content=""
-            style={{
-              minWidth: 0,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: ctx.enableDynamicRowHeight ? "normal" : "nowrap",
-              overflowWrap: ctx.enableDynamicRowHeight ? "anywhere" : undefined,
-            }}
-          >
-            {inner}
-          </div>
-        )}
+        {editing ? <div data-bt-cell-editor="">{inner}</div> : <div data-bt-cell-content="">{inner}</div>}
       </>
     );
   }
@@ -644,14 +674,16 @@ function Cell({
   return (
     <div
       role="gridcell"
-      aria-colindex={layout.gridColumn}
+      aria-colindex={slot.gridColumn}
       data-bt-cell=""
       data-column-key={col.key}
-      data-bt-pinned={layout.pinned || undefined}
+      data-bt-system={system ? "" : undefined}
+      data-bt-pinned={slot.pinned || undefined}
+      data-bt-pin-edge={slot.edge}
       className={cx(
         !system && col.className,
         classNames?.cell,
-        layout.pinned && classNames?.pinnedCell,
+        slot.pinned && classNames?.pinnedCell,
         extraClass,
       )}
       style={style}
@@ -659,7 +691,7 @@ function Cell({
       {content}
     </div>
   );
-}
+});
 
 // ─── Rows ───────────────────────────────────────────────────────────────────
 
@@ -674,6 +706,9 @@ interface RowProps {
   isExpanded: boolean;
   editingColumnKey: string | null;
   measure?: (el: Element | null) => void;
+  treeMeta?: TreeMeta;
+  slots: CellSlot[];
+  env: BodyEnv;
 }
 
 const Row = React.memo(function Row({
@@ -686,10 +721,12 @@ const Row = React.memo(function Row({
   isExpanded,
   editingColumnKey,
   measure,
+  treeMeta,
+  slots,
+  env,
 }: RowProps) {
-  const ctx = useBody();
-  const { classNames, styles, rowHeight } = ctx;
-  const shimmer = !!ctx.isLoading || isShimmerRow(record);
+  const { classNames, styles, rowHeight } = env;
+  const shimmer = env.isLoading || isShimmerRow(record);
   const virtual = top !== undefined;
 
   const positioning: CSSProperties = virtual
@@ -698,35 +735,36 @@ const Row = React.memo(function Row({
         top,
         left: 0,
         width: "100%",
-        ...(ctx.enableRowAnimation ? { transition: "top 0.2s ease" } : null),
+        ...(env.animate ? { transition: "top 0.2s ease" } : null),
       }
     : { position: "relative", width: "100%" };
 
   if (isGroupHeader(record)) {
-    return <GroupRow record={record} index={index} rowKey={rowKey} positioning={positioning} measure={measure} />;
+    return <GroupRow record={record} index={index} rowKey={rowKey} positioning={positioning} measure={measure} env={env} />;
   }
 
   let rowCls: string | undefined;
   let rowSty: CSSProperties | undefined;
   if (!shimmer) {
     try {
-      rowCls = ctx.rowClassName?.(record, index);
+      rowCls = env.rowClassName?.(record, index);
     } catch (err) {
       warnOnce("rowClassName", `rowClassName threw: ${String(err)}`);
     }
     try {
-      rowSty = ctx.rowStyle?.(record, index);
+      rowSty = env.rowStyle?.(record, index);
     } catch (err) {
       warnOnce("rowStyle", `rowStyle threw: ${String(err)}`);
     }
   }
   const [restStyle, rowBg] = splitRowStyle(rowSty);
-  const expanded = isExpanded && !shimmer && !!ctx.expansion && ctx.expansion.canExpand(record);
+  const canExpand = !shimmer && !!env.expansion && env.expansion.canExpand(record);
+  const expanded = isExpanded && canExpand;
 
   let expandedContent: React.ReactNode = null;
   if (expanded) {
     try {
-      expandedContent = ctx.expansion!.render(record, index);
+      expandedContent = env.expansion!.render(record, index);
     } catch (err) {
       warnOnce("expandedRowRender", `expandedRowRender threw: ${String(err)}`);
     }
@@ -742,46 +780,41 @@ const Row = React.memo(function Row({
       data-index={index}
       data-bt-static={shimmer ? "" : undefined}
       data-bt-pinned-row={section !== "body" ? "" : undefined}
-      aria-rowindex={section === "body" ? (ctx.headerRowCount ?? 1) + index + 1 : undefined}
-      aria-selected={ctx.selection && !shimmer ? isSelected : undefined}
-      aria-expanded={ctx.expansion && !shimmer && ctx.expansion.canExpand(record) ? expanded : undefined}
+      data-bt-row-bg={rowBg ? "" : undefined}
+      data-bt-dynamic={env.dynamic ? "" : undefined}
+      data-bt-clickable={env.clickable && !shimmer ? "" : undefined}
+      aria-rowindex={env.rowIndexOffsets[section] + index + 1}
+      aria-selected={env.selection && !shimmer ? isSelected : undefined}
+      aria-level={treeMeta ? treeMeta.level + 1 : undefined}
+      aria-expanded={canExpand ? expanded : treeMeta?.hasChildren ? treeMeta.expanded : undefined}
       className={cx(classNames?.row, section !== "body" && classNames?.pinnedRow, rowCls)}
       style={{
         ...positioning,
         display: "grid",
-        gridTemplateColumns: ctx.gridTemplateColumns,
-        gridTemplateRows: ctx.enableDynamicRowHeight
-          ? `minmax(${rowHeight}px, auto) auto`
-          : `${rowHeight}px auto`,
+        gridTemplateColumns: "var(--bt-cols)",
+        gridTemplateRows: env.dynamic ? `minmax(${rowHeight}px, auto) auto` : `${rowHeight}px auto`,
         ...styles?.row,
         ...(section !== "body" ? styles?.pinnedRow : undefined),
         ...restStyle,
         ...(rowBg ? ({ "--bt-row-bg": rowBg } as CSSProperties) : undefined),
       }}
     >
-      {ctx.orderedColumns.map((col) => {
-        const pinned = col.pinned || false;
-        return (
-          <Cell
-            key={col.key}
-            col={col}
-            layout={{
-              gridColumn: ctx.columnGridIndexMap.get(col.key) ?? 1,
-              pinned,
-              offset: pinned ? ctx.columnOffsets.get(col.key) : undefined,
-              edge:
-                col.key === ctx.pinEdges.left ? "left" : col.key === ctx.pinEdges.right ? "right" : undefined,
-            }}
-            record={record}
-            rowKey={rowKey}
-            rowIndex={index}
-            isSelected={isSelected}
-            isExpanded={isExpanded}
-            isEditing={editingColumnKey === col.key}
-            shimmer={shimmer}
-          />
-        );
-      })}
+      {slots.map((slot) => (
+        <Cell
+          key={slot.col.key}
+          slot={slot}
+          env={env}
+          record={record}
+          rowKey={rowKey}
+          rowIndex={index}
+          isSelected={isSelected && slot.col.key === SELECT_KEY}
+          isExpanded={isExpanded && slot.col.key === EXPAND_KEY}
+          isEditing={editingColumnKey === slot.col.key}
+          shimmer={shimmer}
+          treeMeta={slot.col.key === env.firstDataColumnKey ? treeMeta : undefined}
+          inPinnedRow={section !== "body" && slot.col.key === DRAG_KEY}
+        />
+      ))}
       {expanded && (
         <div style={{ gridColumn: "1 / -1", gridRow: 2, minWidth: 0 }}>
           <div
@@ -790,13 +823,13 @@ const Row = React.memo(function Row({
               position: "sticky",
               left: 0,
               zIndex: Z_PINNED_CELL + 1,
-              width: ctx.scrollAreaWidth > 0 ? ctx.scrollAreaWidth : "100%",
+              width: "var(--bt-viewport-width, 100%)",
               boxSizing: "border-box",
               padding: 20,
               overflow: "auto",
               backgroundColor: v("expandedRowBg"),
               borderBottom: `1px solid ${v("border")}`,
-              ...(ctx.expansion!.maxHeight ? { maxHeight: ctx.expansion!.maxHeight } : null),
+              ...(env.expansion!.maxHeight ? { maxHeight: env.expansion!.maxHeight } : null),
               ...styles?.expandedRow,
             }}
           >
@@ -821,15 +854,16 @@ function GroupRow({
   rowKey,
   positioning,
   measure,
+  env,
 }: {
   record: DataRecord & GroupHeaderRecord;
   index: number;
   rowKey: string;
   positioning: CSSProperties;
   measure?: (el: Element | null) => void;
+  env: BodyEnv;
 }) {
-  const ctx = useBody();
-  const { classNames, styles, grouping } = ctx;
+  const { classNames, styles, grouping } = env;
   const gk = record.__bt_group_key__;
   const collapsed = record.__bt_group_collapsed__;
   const rows = record.__bt_group_rows__;
@@ -849,18 +883,18 @@ function GroupRow({
       data-row-key={rowKey}
       data-index={index}
       data-bt-group-header={gk}
-      aria-rowindex={(ctx.headerRowCount ?? 1) + index + 1}
+      aria-rowindex={env.rowIndexOffsets.body + index + 1}
       aria-expanded={!collapsed}
-      style={{ ...positioning, height: ctx.enableDynamicRowHeight ? undefined : ctx.rowHeight, minHeight: ctx.rowHeight }}
+      style={{ ...positioning, height: env.dynamic ? undefined : env.rowHeight, minHeight: env.rowHeight }}
     >
       <div
         role="gridcell"
-        aria-colspan={ctx.orderedColumns.length}
+        aria-colspan={env.columnCount}
         className={classNames?.groupHeader}
         onClick={toggle}
         style={{
           height: "100%",
-          minHeight: ctx.rowHeight,
+          minHeight: env.rowHeight,
           boxSizing: "border-box",
           borderBottom: `1px solid ${v("border")}`,
           background: v("groupHeaderBg"),
@@ -876,9 +910,9 @@ function GroupRow({
             display: "flex",
             alignItems: "center",
             gap: 8,
-            width: ctx.scrollAreaWidth > 0 ? ctx.scrollAreaWidth : "100%",
+            width: "var(--bt-viewport-width, 100%)",
             height: "100%",
-            minHeight: ctx.rowHeight,
+            minHeight: env.rowHeight,
             boxSizing: "border-box",
             padding: "0 8px",
             overflow: "hidden",
@@ -889,7 +923,7 @@ function GroupRow({
             type="button"
             data-bt-focusable=""
             aria-expanded={!collapsed}
-            aria-label={collapsed ? ctx.locale.expandRow : ctx.locale.collapseRow}
+            aria-label={collapsed ? env.locale.expandRow : env.locale.collapseRow}
             onClick={(e) => {
               e.stopPropagation();
               toggle();
@@ -918,12 +952,92 @@ function GroupRow({
   );
 }
 
+// ─── Column virtualization ──────────────────────────────────────────────────
+
+const widthOf = (col: ColumnType<DataRecord>) => col.width ?? 150;
+
+type ColumnRange = { start: number; end: number };
+
+/** Index range of unpinned columns intersecting `[scrollLeft, scrollLeft + clientWidth)`, plus overscan. */
+function visibleColumnRange(cols: ColumnType<DataRecord>[], scrollLeft: number, clientWidth: number): ColumnRange {
+  let leftW = 0;
+  let rightW = 0;
+  for (const c of cols) {
+    if (c.pinned === "left") leftW += widthOf(c);
+    else if (c.pinned === "right") rightW += widthOf(c);
+  }
+  const viewStart = scrollLeft + leftW;
+  const viewEnd = scrollLeft + clientWidth - rightW;
+  let x = 0;
+  let start = -1;
+  let end = cols.length - 1;
+  for (let i = 0; i < cols.length; i++) {
+    const colStart = x;
+    x += widthOf(cols[i]);
+    if (cols[i].pinned) continue;
+    if (start === -1 && x > viewStart) start = i;
+    if (colStart >= viewEnd) {
+      end = i;
+      break;
+    }
+  }
+  if (start === -1) start = 0;
+  return { start: Math.max(0, start - COLUMN_OVERSCAN), end: Math.min(cols.length - 1, end + COLUMN_OVERSCAN) };
+}
+
+/**
+ * Columns to render when column virtualization is on (null = all). The first
+ * render assumes a typical viewport width (the same on the server and the
+ * client, so hydration matches); the layout effect corrects it before paint.
+ */
+function useColumnRange(
+  rowVirtualizer: RowVirtualizer,
+  columns: ColumnType<DataRecord>[],
+  enabled: boolean,
+): ColumnRange | null {
+  const [range, setRange] = useState<ColumnRange | null>(null);
+  const columnsRef = useLatest(columns);
+
+  useIsomorphicLayoutEffect(() => {
+    const el = rowVirtualizer.options.getScrollElement();
+    if (!enabled || !el) return;
+    let last = "";
+    const compute = (sync: boolean) => {
+      const signature = `${el.scrollLeft}:${el.clientWidth}`;
+      if (signature === last) return;
+      last = signature;
+      const next = visibleColumnRange(columnsRef.current, el.scrollLeft, el.clientWidth);
+      const update = () => setRange((prev) => (prev && prev.start === next.start && prev.end === next.end ? prev : next));
+      if (sync) flushSync(update);
+      else update();
+    };
+    compute(false);
+    const onScroll = () => compute(true);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    let ro: ResizeObserver | undefined;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(() => compute(false));
+      ro.observe(el);
+    }
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      ro?.disconnect();
+    };
+  }, [rowVirtualizer, enabled, columns]);
+
+  if (!enabled) return null;
+  return range ?? visibleColumnRange(columns, 0, INITIAL_VIEWPORT_WIDTH);
+}
+
 // ─── Body ───────────────────────────────────────────────────────────────────
 
 const TableBody: React.FC<TableBodyProps> = (props) => {
   const {
     data,
     orderedColumns,
+    columnGridIndexMap,
+    columnOffsets,
+    pinEdges,
     rowVirtualizer,
     measureRows,
     bodyGridRow,
@@ -934,33 +1048,71 @@ const TableBody: React.FC<TableBodyProps> = (props) => {
     pinnedTopData = EMPTY,
     pinnedBottomData = EMPTY,
     onPinnedHeightChange,
+    onTotalSizeChange,
+    totalSizeCap = Infinity,
     editing,
   } = props;
+
+  const { items: virtualItems, totalSize } = useVirtualItems(rowVirtualizer);
+  const headerRows = props.headerRowCount ?? 1;
+  const offsets = props.rowIndexOffsets;
+  const rowIndexOffsets = useMemo(
+    () => ({
+      top: offsets?.top ?? headerRows,
+      body: offsets?.body ?? headerRows,
+      bottom: offsets?.bottom ?? headerRows,
+    }),
+    [offsets?.top, offsets?.body, offsets?.bottom, headerRows],
+  );
+  const [lazyCache] = useState<LazyCache>(() => new WeakMap());
 
   const firstDataColumnKey = useMemo(
     () => orderedColumns.find((c) => !isSystemKey(c.key))?.key,
     [orderedColumns],
   );
-  const ctx = useMemo<BodyContextValue>(
-    () => ({ ...props, firstDataColumnKey, locale: props.locale ?? defaultLocale }),
-    // Rows only depend on these; `data`, selection and the virtualizer are passed per row.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [
-      orderedColumns,
+
+  const env = useMemo<BodyEnv>(
+    () => ({
+      rowHeight: props.rowHeight,
+      dynamic: !!props.enableDynamicRowHeight,
+      isLoading: !!props.isLoading,
       firstDataColumnKey,
-      props.columnGridIndexMap,
-      props.columnOffsets,
-      props.pinEdges,
-      props.gridTemplateColumns,
-      props.scrollAreaWidth,
+      columnCount: orderedColumns.length,
+      rowIndexOffsets: rowIndexOffsets,
+      animate: !!props.enableRowAnimation,
+      clickable: !!props.clickable,
+      selection: props.selection,
+      expansion: props.expansion,
+      tree: props.tree,
+      grouping: props.grouping,
+      onEdit: editing?.onEdit,
+      onEditComplete: editing?.onComplete,
+      rowDrag: props.rowDrag,
+      rowClassName: props.rowClassName,
+      rowStyle: props.rowStyle,
+      cellStyle: props.cellStyle,
+      cellClassName: props.cellClassName,
+      classNames: props.classNames,
+      styles: props.styles,
+      icons: props.icons,
+      locale: props.locale ?? defaultLocale,
+      lazyCache,
+    }),
+    [
       props.rowHeight,
       props.enableDynamicRowHeight,
       props.isLoading,
+      firstDataColumnKey,
+      orderedColumns.length,
+      rowIndexOffsets,
+      props.enableRowAnimation,
+      props.clickable,
       props.selection,
       props.expansion,
       props.tree,
       props.grouping,
-      props.editing,
+      editing?.onEdit,
+      editing?.onComplete,
       props.rowDrag,
       props.rowClassName,
       props.rowStyle,
@@ -970,20 +1122,46 @@ const TableBody: React.FC<TableBodyProps> = (props) => {
       props.styles,
       props.icons,
       props.locale,
-      props.enableRowAnimation,
-      props.headerRowCount,
+      lazyCache,
     ],
   );
 
+  const allSlots = useMemo<CellSlot[]>(
+    () =>
+      orderedColumns.map((col) => {
+        const pinned = col.pinned || false;
+        return {
+          col,
+          gridColumn: columnGridIndexMap.get(col.key) ?? 1,
+          pinned,
+          offset: pinned ? columnOffsets.get(col.key) : undefined,
+          edge: col.key === pinEdges.left ? "left" : col.key === pinEdges.right ? "right" : undefined,
+          system: isSystemKey(col.key),
+        };
+      }),
+    [orderedColumns, columnGridIndexMap, columnOffsets, pinEdges],
+  );
+
+  const colRange = useColumnRange(rowVirtualizer, orderedColumns, !!props.enableColumnVirtualization);
+  const slots = useMemo(
+    () => (colRange ? allSlots.filter((s, i) => s.pinned || (i >= colRange.start && i <= colRange.end)) : allSlots),
+    [allSlots, colRange],
+  );
+
+  const reportSize = useLatest(onTotalSizeChange);
+  const cappedSize = Math.min(totalSize, totalSizeCap);
+  useIsomorphicLayoutEffect(() => {
+    reportSize.current?.(cappedSize);
+  }, [cappedSize]);
+
   const topRef = useRef<HTMLDivElement>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
-  const reportRef = useRef(onPinnedHeightChange);
-  reportRef.current = onPinnedHeightChange;
+  const reportPinned = useLatest(onPinnedHeightChange);
   const hasTop = pinnedTopData.length > 0;
   const hasBottom = pinnedBottomData.length > 0;
   useIsomorphicLayoutEffect(() => {
     const report = () =>
-      reportRef.current?.(topRef.current?.offsetHeight ?? 0, bottomRef.current?.offsetHeight ?? 0);
+      reportPinned.current?.(topRef.current?.offsetHeight ?? 0, bottomRef.current?.offsetHeight ?? 0);
     report();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(report);
@@ -992,9 +1170,8 @@ const TableBody: React.FC<TableBodyProps> = (props) => {
     return () => ro.disconnect();
   }, [hasTop, hasBottom]);
 
-  const totalSize = rowVirtualizer.getTotalSize();
-  const virtualItems = rowVirtualizer.getVirtualItems();
   const editingCell = editing?.cell ?? null;
+  const measure = measureRows ? rowVirtualizer.measureElement : undefined;
 
   const renderRow = (record: DataRecord, index: number, section: Section, item?: VirtualItem) => {
     const rowKey = getRowKey(record, index);
@@ -1009,7 +1186,10 @@ const TableBody: React.FC<TableBodyProps> = (props) => {
         isSelected={!!selectedKeys?.has(rowKey)}
         isExpanded={!!expandedKeys?.has(rowKey)}
         editingColumnKey={editingCell?.rowKey === rowKey ? editingCell.columnKey : null}
-        measure={item && measureRows ? rowVirtualizer.measureElement : undefined}
+        measure={item ? measure : undefined}
+        treeMeta={props.treeMeta?.get(record)}
+        slots={slots}
+        env={env}
       />
     );
   };
@@ -1026,7 +1206,7 @@ const TableBody: React.FC<TableBodyProps> = (props) => {
   };
 
   return (
-    <BodyContext.Provider value={ctx}>
+    <>
       <div
         role="rowgroup"
         data-bt-body=""
@@ -1077,7 +1257,7 @@ const TableBody: React.FC<TableBodyProps> = (props) => {
           </div>
         </div>
       )}
-    </BodyContext.Provider>
+    </>
   );
 };
 

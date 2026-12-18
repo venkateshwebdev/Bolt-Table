@@ -54,10 +54,13 @@ function buildSchemaFingerprint<T extends DataRecord>(
   columns: ColumnType<T>[],
   dataLen: number,
 ): string {
-  return columns
-    .filter((c) => c.key !== "__select__" && c.key !== "__expand__")
-    .map((c) => c.key)
-    .join(",") + `:${dataLen}`;
+  // Everything the prompt prints about a column, so hiding/resizing/pinning invalidates the cache.
+  return JSON.stringify([
+    dataLen,
+    columns
+      .filter((c) => c.key !== "__select__" && c.key !== "__expand__")
+      .map((c) => [c.key, c.dataIndex ?? null, typeof c.title === "string" ? c.title : null, c.width ?? null, c.pinned ?? null, !!c.hidden]),
+  ]);
 }
 
 export function buildSystemPrompt<T extends DataRecord>(
@@ -192,8 +195,8 @@ export async function callAI(
         messages: [...conversationHistory, { role: "user", content: userQuery }],
         // Current models always think; leave room for reasoning plus the JSON answer.
         max_tokens: maxTokens ?? 16000,
-        // Current Claude models reject sampling parameters; only send one if explicitly configured.
-        ...(temperature != null ? { temperature } : null),
+        // Current Claude models reject sampling parameters: only send one together with an explicitly chosen model.
+        ...(temperature != null && !useDefaultModel ? { temperature } : null),
         ...(useDefaultModel ? { fallbacks: "default" } : null),
       }),
     });
@@ -238,7 +241,7 @@ export function parseAIResponse(raw: string): AIResponse {
 
   return {
     operations: sanitizeOperations(parsed.operations),
-    message: typeof parsed.message === "string" ? parsed.message : "AI operations applied.",
+    message: typeof parsed.message === "string" ? parsed.message : "",
   };
 }
 
@@ -274,9 +277,38 @@ const ALLOWED_STYLE_PROPS = new Set([
   "borderColor",
   "outline",
 ]);
-const UNSAFE_STYLE_VALUE = /url\(|image\(|expression\(|javascript:|@import|[<>{};]/i;
+// Backslashes (CSS escapes such as `u\72l(`), quotes, `//` and structural characters are never needed for colors/borders.
+const UNSAFE_STYLE_VALUE = /[\\"'`<>{};@]|\/\/|javascript:|expression/i;
+/** CSS functions an AI style may use. Anything else (`url()`, `image-set()`, `paint()`, …) could load resources. */
+const ALLOWED_STYLE_FUNCTIONS = new Set([
+  "rgb",
+  "rgba",
+  "hsl",
+  "hsla",
+  "hwb",
+  "lab",
+  "lch",
+  "oklab",
+  "oklch",
+  "color",
+  "color-mix",
+  "linear-gradient",
+  "repeating-linear-gradient",
+  "radial-gradient",
+  "var",
+  "calc",
+]);
 
-/** Keeps only allow-listed, URL-free style declarations from model output. */
+function usesOnlySafeFunctions(value: string): boolean {
+  const fn = /([a-z-]*)\s*\(/gi;
+  let m: RegExpExecArray | null;
+  while ((m = fn.exec(value))) {
+    if (!ALLOWED_STYLE_FUNCTIONS.has(m[1].toLowerCase())) return false;
+  }
+  return true;
+}
+
+/** Keeps only allow-listed, resource-free style declarations from model output. */
 export function sanitizeStyle(style: unknown): Record<string, string> {
   const out: Record<string, string> = {};
   if (!style || typeof style !== "object") return out;
@@ -284,7 +316,7 @@ export function sanitizeStyle(style: unknown): Record<string, string> {
     if (!ALLOWED_STYLE_PROPS.has(prop)) continue;
     if (typeof value !== "string" && typeof value !== "number") continue;
     const str = String(value);
-    if (str.length > 120 || UNSAFE_STYLE_VALUE.test(str)) continue;
+    if (str.length > 120 || UNSAFE_STYLE_VALUE.test(str) || !usesOnlySafeFunctions(str)) continue;
     out[prop] = str;
   }
   return out;
@@ -346,28 +378,71 @@ export function sanitizeOperations(ops: unknown[]): AIOperation[] {
   return out;
 }
 
+const NUMERIC = /^\s*[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?\s*$/i;
+const DATE_LIKE = /^\d{4}-\d{2}-\d{2}|^\d{1,2}\/\d{1,2}\/\d{2,4}/;
+
+function asNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isNaN(value) ? null : value;
+  if (typeof value === "string" && NUMERIC.test(value)) return Number(value);
+  return null;
+}
+
+function asTime(value: unknown): number | null {
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.getTime();
+  if (typeof value === "string" && DATE_LIKE.test(value.trim())) {
+    const t = Date.parse(value);
+    return Number.isNaN(t) ? null : t;
+  }
+  return null;
+}
+
+/** Orders two values numerically or chronologically; null when they aren't comparable (empty, text). */
+function compareOrdered(a: unknown, b: unknown): number | null {
+  const na = asNumber(a);
+  const nb = asNumber(b);
+  if (na != null && nb != null) return na - nb;
+  const ta = asTime(a);
+  const tb = asTime(b);
+  if (ta != null && tb != null) return ta - tb;
+  return null;
+}
+
+/** Loose equality that also matches dates against date strings. */
+function looselyEqual(a: unknown, b: unknown): boolean {
+  if (a instanceof Date || b instanceof Date) return compareOrdered(a, b) === 0;
+  // eslint-disable-next-line eqeqeq
+  return a == b;
+}
+
 export function evaluateCondition(
   condition: AICondition,
   row: DataRecord,
 ): boolean {
   const rawVal = row[condition.column];
   const target = condition.value;
+  const ordered = () => compareOrdered(rawVal, target);
 
   switch (condition.op) {
     case "eq":
-      // eslint-disable-next-line eqeqeq
-      return rawVal == target;
+      return looselyEqual(rawVal, target);
     case "neq":
-      // eslint-disable-next-line eqeqeq
-      return rawVal != target;
-    case "gt":
-      return Number(rawVal) > Number(target);
-    case "gte":
-      return Number(rawVal) >= Number(target);
-    case "lt":
-      return Number(rawVal) < Number(target);
-    case "lte":
-      return Number(rawVal) <= Number(target);
+      return !looselyEqual(rawVal, target);
+    case "gt": {
+      const c = ordered();
+      return c != null && c > 0;
+    }
+    case "gte": {
+      const c = ordered();
+      return c != null && c >= 0;
+    }
+    case "lt": {
+      const c = ordered();
+      return c != null && c < 0;
+    }
+    case "lte": {
+      const c = ordered();
+      return c != null && c <= 0;
+    }
     case "contains":
       return String(rawVal ?? "")
         .toLowerCase()
@@ -385,17 +460,9 @@ export function evaluateCondition(
         .toLowerCase()
         .endsWith(String(target).toLowerCase());
     case "in":
-      if (Array.isArray(target)) {
-        // eslint-disable-next-line eqeqeq
-        return target.some((t) => rawVal == t);
-      }
-      return false;
+      return Array.isArray(target) ? target.some((t) => looselyEqual(rawVal, t)) : looselyEqual(rawVal, target);
     case "notIn":
-      if (Array.isArray(target)) {
-        // eslint-disable-next-line eqeqeq
-        return !target.some((t) => rawVal == t);
-      }
-      return true;
+      return Array.isArray(target) ? !target.some((t) => looselyEqual(rawVal, t)) : !looselyEqual(rawVal, target);
     default:
       return true;
   }
@@ -418,24 +485,6 @@ export function applyAIFilter<T extends DataRecord>(
   op: AIFilterOperation,
 ): T[] {
   return data.filter((row) => matchesConditions(op.conditions, op.logic, row));
-}
-
-export function applyAISort<T extends DataRecord>(
-  data: T[],
-  op: AISortOperation,
-): T[] {
-  const dir = op.direction === "asc" ? 1 : -1;
-  const col = op.column;
-  return [...data].sort((a, b) => {
-    const aVal = a[col];
-    const bVal = b[col];
-    if (aVal == null && bVal == null) return 0;
-    if (aVal == null) return 1;
-    if (bVal == null) return -1;
-    if (typeof aVal === "number" && typeof bVal === "number")
-      return (aVal - bVal) * dir;
-    return String(aVal).localeCompare(String(bVal)) * dir;
-  });
 }
 
 export function getAIRowStyle(
@@ -528,10 +577,6 @@ export function applyAIOperations<T extends DataRecord>(
         setPageOp = op;
         break;
     }
-  }
-
-  if (sortOp) {
-    filteredData = applyAISort(filteredData, sortOp);
   }
 
   return { filteredData, sortOp, styleOps, cellStyleOps, hideColumns, showColumns, resizeOps, reorderOp, pinOps, setPageOp };

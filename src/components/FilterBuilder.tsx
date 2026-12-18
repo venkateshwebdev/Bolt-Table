@@ -50,14 +50,10 @@ export function FilterBuilder({
 }: FilterBuilderProps) {
   const panelRef = useRef<HTMLDivElement>(null);
 
+  // Focus the first rule once on open (not on every re-render, which would steal focus while typing).
   useEffect(() => {
-    panelRef.current?.querySelector<HTMLElement>("select, input, button")?.focus({ preventScroll: true });
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+    panelRef.current?.querySelector<HTMLElement>("select, input")?.focus({ preventScroll: true });
+  }, []);
 
   const update = (id: number, patch: Partial<FilterBuilderRule>) =>
     onRulesChange(rules.map((r) => (r.id === id ? { ...r, ...patch } : r)));
@@ -70,7 +66,11 @@ export function FilterBuilder({
       data-bt-drawer=""
       className={classNames.filterDrawer}
       onKeyDown={(e) => {
-        if (e.key === "Enter" && (e.target as HTMLElement).tagName === "INPUT") onApply();
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          onClose();
+        } else if (e.key === "Enter" && (e.target as HTMLElement).tagName === "INPUT") onApply();
       }}
       style={{
         position: "absolute",

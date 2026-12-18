@@ -146,18 +146,25 @@ export function Popover({
     return () => ro.disconnect();
   }, [place]);
 
-  // Focus management: remember the previously focused element, focus inside, restore on close.
+  // Focus management: remember the previously focused element and restore it on close.
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
-    if (autoFocus) {
-      const first = panelRef.current?.querySelector<HTMLElement>(focusableSelector);
-      first?.focus({ preventScroll: true });
-    }
     return () => {
       if (previous && document.contains(previous)) previous.focus({ preventScroll: true });
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Move focus inside once the panel is positioned: until then it's `visibility: hidden`, which can't take focus.
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!pos || !autoFocus || focusedRef.current) return;
+    focusedRef.current = true;
+    // Some matches (e.g. a <label> menu item) can't take focus; use the first one that does.
+    for (const el of Array.from(panelRef.current?.querySelectorAll<HTMLElement>(focusableSelector) ?? [])) {
+      el.focus({ preventScroll: true });
+      if (document.activeElement === el) break;
+    }
+  }, [pos, autoFocus]);
 
   // Dismissal.
   useEffect(() => {

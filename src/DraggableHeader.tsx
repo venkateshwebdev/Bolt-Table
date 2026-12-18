@@ -71,6 +71,7 @@ interface DraggableHeaderProps {
 }
 
 const ICON_12: CSSProperties = { width: 12, height: 12 };
+const ICON_14: CSSProperties = { width: 14, height: 14 };
 
 const DraggableHeader = React.memo(function DraggableHeader({
   column,
@@ -132,7 +133,8 @@ const DraggableHeader = React.memo(function DraggableHeader({
 
     const startX = e.clientX;
     const startY = e.clientY;
-    let dragging = false;
+    // Past the drag threshold the gesture is no longer a click, even when the column can't be dragged.
+    let moved = false;
     longPressFiredRef.current = false;
     const timer =
       e.pointerType === "mouse"
@@ -144,17 +146,18 @@ const DraggableHeader = React.memo(function DraggableHeader({
           }, LONG_PRESS_MS);
 
     const onMove = (ev: PointerEvent) => {
+      if (moved) return;
       const dist = Math.hypot(ev.clientX - startX, ev.clientY - startY);
       if (dist < DRAG_THRESHOLD) return;
+      moved = true;
       if (timer) clearTimeout(timer);
       if (!props.current.draggable) return;
-      dragging = true;
       cleanup();
       props.current.onColumnDragStart?.(props.current.key, ev, headerEl);
     };
     const onUp = (ev: PointerEvent) => {
       cleanup();
-      if (dragging || longPressFiredRef.current) return;
+      if (moved || longPressFiredRef.current) return;
       if (ev.type === "pointercancel") return;
       if (props.current.sortable) props.current.onSort?.(props.current.key, undefined, ev.shiftKey);
     };
@@ -275,7 +278,6 @@ const DraggableHeader = React.memo(function DraggableHeader({
             column={column}
             value={filterValue}
             locale={locale}
-            onChange={(val) => onFilter?.(column.key, val)}
             onSubmit={(val) => {
               onFilter?.(column.key, val);
               closeMenu();
@@ -372,18 +374,17 @@ const DraggableHeader = React.memo(function DraggableHeader({
     );
   }
 
+  // The grip takes its own space before the title (it used to float over the column's left edge,
+  // touching the previous column's divider and the title). Right-aligned headers keep it at the left edge.
   const grip = !hideGripIcon && draggable && (
     <span
       data-bt-grip=""
       aria-hidden="true"
       style={{
-        position: "absolute",
-        left: -2,
-        top: "50%",
-        transform: "translateY(-50%)",
-        display: "flex",
+        display: "inline-flex",
+        flexShrink: 0,
         pointerEvents: "none",
-        cursor: "grab",
+        ...(align === "right" ? { marginRight: "auto" } : null),
       }}
     >
       {icons?.gripVertical ?? gripIcon ?? <GripVerticalIcon style={ICON_12} />}
@@ -411,10 +412,12 @@ const DraggableHeader = React.memo(function DraggableHeader({
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
+          // Ctrl+click on macOS (and touch long-press) also delivers pointerup: don't let it sort.
+          cleanupRef.current?.();
           openMenuAt(e.clientX, e.clientY);
         }}
       >
-        {grip}
+        {align !== "right" && grip}
 
         <span data-bt-header-title="" style={{ minWidth: 0, overflow: "hidden", textOverflow: "ellipsis" }}>
           {column.title}
@@ -424,8 +427,8 @@ const DraggableHeader = React.memo(function DraggableHeader({
         {sortDirection === "asc" || sortDirection === "desc" ? (
           <span style={sortIconColor}>
             {sortDirection === "asc"
-              ? (icons?.sortAsc ?? <ArrowUpAZIcon style={ICON_12} />)
-              : (icons?.sortDesc ?? <ArrowDownAZIcon style={ICON_12} />)}
+              ? (icons?.sortAsc ?? <ArrowUpAZIcon style={ICON_14} />)
+              : (icons?.sortDesc ?? <ArrowDownAZIcon style={ICON_14} />)}
             {sortPriority != null && sortPriority > 0 && (
               <span style={{ fontSize: "0.7em", fontWeight: 700, lineHeight: 1, minWidth: 6, textAlign: "center" }}>
                 {sortPriority}
@@ -435,7 +438,7 @@ const DraggableHeader = React.memo(function DraggableHeader({
         ) : (
           sortable && (
             <span data-bt-sort-hint="" style={{ display: "inline-flex", flexShrink: 0 }}>
-              {icons?.sortAsc ?? <ArrowUpAZIcon style={ICON_12} />}
+              {icons?.sortAsc ?? <ArrowUpAZIcon style={ICON_14} />}
             </span>
           )
         )}
@@ -446,6 +449,8 @@ const DraggableHeader = React.memo(function DraggableHeader({
           </span>
         )}
         </span>
+
+        {align === "right" && grip}
 
         {pinned && onTogglePin && (
           <button
@@ -522,28 +527,24 @@ function FilterEditor({
   column,
   value,
   locale,
-  onChange,
   onSubmit,
 }: {
   column: ColumnType<DataRecord>;
   value: string;
   locale: BoltTableLocale;
-  onChange: (value: string) => void;
   onSubmit: (value: string) => void;
 }) {
   const range = parseRange(value) ?? ["", ""];
   const [from, setFrom] = useState(range[0]);
   const [to, setTo] = useState(range[1]);
+  const isRange = column.filterType === "dateRange" || column.filterType === "numberRange";
 
-  if (column.filterType === "dateRange" || column.filterType === "numberRange") {
+  // Range filters apply on Enter or "Apply" (like the text filter). Applying on every keystroke
+  // would reset the page and scroll position — which also dismissed this menu — while typing.
+  if (isRange) {
     const type = column.filterType === "dateRange" ? "date" : "number";
     const labels =
       column.filterType === "dateRange" ? [locale.rangeFrom, locale.rangeTo] : [locale.rangeMin, locale.rangeMax];
-    const update = (nextFrom: string, nextTo: string) => {
-      setFrom(nextFrom);
-      setTo(nextTo);
-      onChange(formatRange(nextFrom, nextTo));
-    };
     return (
       <div
         style={{
@@ -553,7 +554,9 @@ function FilterEditor({
           gap: "6px 8px",
           padding: "6px 12px",
         }}
-        onKeyDown={(e) => e.key === "Enter" && onSubmit(formatRange(from, to))}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && !e.nativeEvent.isComposing) onSubmit(formatRange(from, to));
+        }}
       >
         <label style={{ color: v("textMuted") }}>{labels[0]}</label>
         <input
@@ -561,8 +564,9 @@ function FilterEditor({
           type={type}
           autoFocus
           value={from}
+          aria-label={labels[0]}
           placeholder={labels[0]}
-          onChange={(e) => update(e.target.value, to)}
+          onChange={(e) => setFrom(e.target.value)}
           style={{ width: "100%" }}
         />
         <label style={{ color: v("textMuted") }}>{labels[1]}</label>
@@ -570,10 +574,19 @@ function FilterEditor({
           data-bt-input=""
           type={type}
           value={to}
+          aria-label={labels[1]}
           placeholder={labels[1]}
-          onChange={(e) => update(from, e.target.value)}
+          onChange={(e) => setTo(e.target.value)}
           style={{ width: "100%" }}
         />
+        <button
+          type="button"
+          data-bt-btn="primary"
+          onClick={() => onSubmit(formatRange(from, to))}
+          style={{ gridColumn: "1 / -1", height: 26 }}
+        >
+          {locale.applyFilter}
+        </button>
       </div>
     );
   }
@@ -585,9 +598,10 @@ function FilterEditor({
         type="text"
         autoFocus
         defaultValue={value}
+        aria-label={locale.filterPlaceholder}
         placeholder={locale.filterPlaceholder}
         onKeyDown={(e) => {
-          if (e.key === "Enter") onSubmit((e.target as HTMLInputElement).value.trim());
+          if (e.key === "Enter" && !e.nativeEvent.isComposing) onSubmit((e.target as HTMLInputElement).value.trim());
         }}
         style={{ width: "100%" }}
       />
